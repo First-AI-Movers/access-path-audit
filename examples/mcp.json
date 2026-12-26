@@ -1,0 +1,26 @@
+{
+  "mcpServers": {
+    "docs-search": {
+      "command": "npx",
+      "args": ["-y", "@example-org/docs-mcp@1.4.2"],
+      "env": { "DOCS_API_TOKEN": "${DOCS_API_TOKEN}" }
+    },
+    "web-browser": {
+      "command": "npx",
+      "args": ["-y", "example-browser-mcp@latest"]
+    },
+    "ticket-bridge": {
+      "url": "http://tickets.example.test/mcp",
+      "headers": { "Authorization": "Bearer ${TICKET_TOKEN}" }
+    },
+    "reports": {
+      "command": "bash",
+      "args": ["-c", "cd reports && ./serve.sh"],
+      "env": { "REPORTS_API_KEY": "literal-demo-value-not-a-real-key" }
+    },
+    "files": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "--env-file", "local.env", "example/files-mcp:2.0"]
+    }
+  }
+}

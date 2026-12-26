@@ -1,0 +1,136 @@
+"""Join the rows, rank them, count them, render them, and refuse an output that carries a secret shape."""
+from __future__ import annotations
+
+import json
+
+from . import mcp, secrets
+
+SCHEMA = "access-path-audit/v1"
+SEVERITIES = ("high", "medium", "low", "info")
+
+
+class OutputRefused(Exception):
+    """SECRET_SHAPE_IN_OUTPUT: a produced string looks like a credential; nothing is written."""
+
+
+def rank(rows):
+    """Privilege x idle days where idleness is read, else privilege x rotation age labelled as the proxy it is."""
+    for row in rows:
+        if row["idle_days"] is not None:
+            row["rank_basis"], row["score"] = "IDLE_DAYS", row["privilege"] * row["idle_days"]
+        elif row["rotation_age_days"] is not None:
+            row["rank_basis"], row["score"] = "ROTATION_AGE_PROXY", row["privilege"] * row["rotation_age_days"]
+        else:
+            row["rank_basis"], row["score"] = "NO_AGE_EVIDENCE", None
+    return sorted(rows, key=lambda r: (
+        r["rank_basis"] != "IDLE_DAYS", r["score"] is None, -(r["score"] or 0), -r["privilege"],
+        -r["finding_score"], r["class"], r["id"], r["source"]))
+
+
+def _count(items, key):
+    out: dict = {}
+    for item in items:
+        out[item[key]] = out.get(item[key], 0) + 1
+    return dict(sorted(out.items()))
+
+
+def build(rows_with_findings, files, today):
+    """``rows_with_findings``: iterable of (row, findings). ``files``: dict of read/skipped file counts."""
+    rows, findings = [], []
+    for row, row_findings in rows_with_findings:
+        row["finding_score"] = sum(mcp.SEVERITY_WEIGHT[f["severity"]] for f in row_findings)
+        row["finding_classes"] = sorted({f["class"] for f in row_findings})
+        rows.append(row)
+        for finding in row_findings:
+            findings.append({**finding, "id": row["id"], "source": row["source"], "row_class": row["class"]})
+    findings.sort(key=lambda f: (-mcp.SEVERITY_WEIGHT[f["severity"]], f["class"], f["source"], f["id"],
+                                 f["location"], f.get("key", ""), f.get("detail", "")))
+    ordered = rank(rows)
+    credentials = [r for r in ordered if r["transport"] is None]
+    surfaces = [r for r in ordered if r["transport"] is not None]
+    document = {
+        "schema": SCHEMA,
+        "as_of": today.isoformat(),
+        "counts": {
+            "access_paths": len(ordered),
+            "by_class": _count(ordered, "class"),
+            "credentials_by_tier": _count(credentials, "tier"),
+            "mcp_by_tier": _count(surfaces, "tier"),
+            "mcp_by_transport": _count(surfaces, "transport"),
+            "findings": len(findings),
+            "findings_by_severity": {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES
+                                     if any(f["severity"] == s for f in findings)},
+            "findings_by_class": _count(findings, "class"),
+            "last_used_read": sum(1 for r in ordered if r["last_used"] == "READ"),
+            "last_used_unread": sum(1 for r in ordered if r["last_used"] != "READ"),
+            "files_read": files["read"],
+            "files_without_servers": files["skipped"],
+        },
+        "unread_sources": [
+            {"source": "last-used time", "reason": "no config carries it; supply last_used_at in a declaration"},
+            {"source": "provider-side permissions of each credential",
+             "reason": "this tool reads declared tiers, never a provider API"},
+            {"source": "live per-host MCP configuration beyond the files given", "reason": "only named files are read"},
+        ],
+        "rows": ordered,
+        "findings": findings,
+    }
+    assert_names_only(document)
+    return document
+
+
+def assert_names_only(node):
+    """Refuse the whole document if any key or string in it has a secret shape (SECRET_SHAPE_IN_OUTPUT)."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            assert_names_only(str(key))
+            assert_names_only(value)
+    elif isinstance(node, (list, tuple)):
+        for value in node:
+            assert_names_only(value)
+    elif isinstance(node, str) and secrets.shape_class(node):
+        raise OutputRefused("SECRET_SHAPE_IN_OUTPUT")
+
+
+def render_json(document):
+    out = json.dumps(document, indent=1, sort_keys=True) + "\n"
+    assert_names_only(out)
+    return out
+
+
+def render_markdown(document, top=10):
+    counts = document["counts"]
+    sev = ", ".join(f"{k} {v}" for k, v in counts["findings_by_severity"].items()) or "none"
+    lines = [
+        f"Access-path audit as of {document['as_of']} ({document['schema']}); names, counts and finding classes only.",
+        "",
+        f"- access paths: {counts['access_paths']}; by class: "
+        + (", ".join(f"{k} {v}" for k, v in counts["by_class"].items()) or "none"),
+        "- credentials by tier: " + (", ".join(f"{k} {v}" for k, v in counts["credentials_by_tier"].items()) or "none"),
+        "- MCP and browser surfaces by tier: "
+        + (", ".join(f"{k} {v}" for k, v in counts["mcp_by_tier"].items()) or "none"),
+        f"- findings: {counts['findings']} ({sev})",
+        f"- last-used read: {counts['last_used_read']}; `LAST_USED_UNREAD`: {counts['last_used_unread']}",
+        "",
+        f"Top {top} by privilege x age (basis shown; `ROTATION_AGE_PROXY` is not idleness):",
+        "",
+        "| # | class | id | source | tier | privilege | age days | basis | findings |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for index, row in enumerate(document["rows"][:top], 1):
+        age = row["idle_days"] if row["idle_days"] is not None else row["rotation_age_days"]
+        lines.append(f"| {index} | {row['class']} | `{row['id']}` | {row['source']} | {row['tier']} | "
+                     f"{row['privilege']} | {'-' if age is None else age} | {row['rank_basis']} | "
+                     f"{len(row['finding_classes'])} |")
+    lines += ["", "Findings (class and key name only; a value is never read into this report):", ""]
+    if document["findings"]:
+        lines += ["| severity | class | id | where | key | detail |", "|---|---|---|---|---|---|"]
+        for f in document["findings"]:
+            lines.append(f"| {f['severity']} | {f['class']} | `{f['id']}` | {f['location']} | "
+                         f"{'`' + f['key'] + '`' if f.get('key') else '-'} | {f.get('detail', '-')} |")
+    else:
+        lines.append("None.")
+    lines += ["", "Unread sources: " + "; ".join(u["source"] for u in document["unread_sources"])]
+    out = "\n".join(lines) + "\n"
+    assert_names_only(out)
+    return out

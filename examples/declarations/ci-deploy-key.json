@@ -1,0 +1,10 @@
+{
+  "schema": "access-path-declaration/v1",
+  "name": "ci-deploy-key",
+  "class": "deploy_key",
+  "tier": "write",
+  "issuer": "git-host",
+  "scope": "one repository",
+  "owner": "platform-team",
+  "rotated_at": "2025-06-01"
+}

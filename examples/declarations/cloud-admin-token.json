@@ -1,0 +1,9 @@
+{
+  "schema": "access-path-declaration/v1",
+  "name": "cloud-admin-token",
+  "class": "api_token",
+  "tier": "admin",
+  "issuer": "cloud-provider",
+  "owner": "platform-team",
+  "rotated_at": "2024-11-15"
+}
