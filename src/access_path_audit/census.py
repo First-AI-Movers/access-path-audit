@@ -1,6 +1,7 @@
 """Join the rows, rank them, count them, render them, and refuse an output that carries a secret shape."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from urllib.parse import quote
@@ -101,11 +102,26 @@ def assert_names_only(node):
         raise OutputRefused("SECRET_SHAPE_IN_OUTPUT")
 
 
-_DISPLAY_SUFFIX_RE = re.compile(r"(?:#\d+)?(?::project-\d+)?$")
+_PROJECT_SUFFIX = re.compile(r":project-\d+$")
+SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+SARIF_HELP = ("The README of access-path-audit lists what each finding class means. The message names the server and the position "
+              "of the finding; the value itself is never in this report.")
 
 
-def render_sarif(document):
-    """Render findings as deterministic SARIF 2.1.0 (zero command words/args/secrets, zero host paths)."""
+def _sarif_uri(source, uris):
+    """The file behind a source label: its path as the caller typed it when that is relative, else its name."""
+    for label in (source, _PROJECT_SUFFIX.sub("", source)):
+        if label in uris:
+            return quote(uris[label], safe="/")
+    return quote(source, safe="")
+
+
+def render_sarif(document, uris=None):
+    """Render findings as deterministic SARIF 2.1.0 with every property GitHub code scanning requires.
+
+    ``uris`` maps a source label to its relative path (see ``cli.collect``). JSON carries no line numbers here, so every result points
+    at line 1. No command word, argument, secret or absolute host path is written."""
+    uris = uris or {}
     level_map = {"high": "error", "medium": "warning", "low": "note", "info": "note"}
     rule_ids = sorted({f["class"] for f in document["findings"]})
     rules = [
@@ -113,6 +129,8 @@ def render_sarif(document):
             "id": rid,
             "name": rid,
             "shortDescription": {"text": f"access-path-audit finding class: {rid}"},
+            "fullDescription": {"text": f"The audited configuration has a finding of class {rid}."},
+            "help": {"text": SARIF_HELP},
         }
         for rid in rule_ids
     ]
@@ -123,16 +141,19 @@ def render_sarif(document):
             loc_parts.append(f"key={f['key']}")
         if f.get("detail"):
             loc_parts.append(f["detail"])
-        base_name = _DISPLAY_SUFFIX_RE.sub("", f["source"]) or f["source"]
+        uri = _sarif_uri(f["source"], uris)
+        identity = "\0".join((uri, f["source"], f["id"], f["class"], *loc_parts))
         results.append({
             "ruleId": f["class"],
             "level": level_map.get(f["severity"], "note"),
             "message": {"text": f"{f['id']}: {f['class']} ({', '.join(loc_parts)})"},
             "locations": [{
                 "physicalLocation": {
-                    "artifactLocation": {"uri": quote(base_name, safe="")},
+                    "artifactLocation": {"uri": uri},
+                    "region": {"startLine": 1, "startColumn": 1, "endLine": 1, "endColumn": 2},
                 }
             }],
+            "partialFingerprints": {"accessPathFinding/v1": hashlib.sha256(identity.encode()).hexdigest()[:32]},
             "properties": {
                 "severity": f["severity"],
                 "id": f["id"],
@@ -142,6 +163,7 @@ def render_sarif(document):
             },
         })
     sarif = {
+        "$schema": SARIF_SCHEMA,
         "version": "2.1.0",
         "runs": [{
             "tool": {

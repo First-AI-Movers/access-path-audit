@@ -3,7 +3,7 @@
 ## 1.0.0
 
 - Incorporates all **0.1.1 security hardening** (zero command words/arguments/addresses echoed, positional tokens `args[2]`/`query[1]`/`setting[1]`, `NAME_WITHHELD` second net with Unicode NFKC folding & URL unquoting, strict duplicate-JSON-key and `NaN`/`Infinity` rejection, bounded reads, recursive declaration refusals, outer `UNEXPECTED_ERROR` guard).
-- Added `--format sarif` (deterministic SARIF 2.1.0 output preserving every zero-echo and `NAME_WITHHELD` invariant; percent-encoded base filenames in `artifactLocation.uri` with display suffixes in `properties.sourceLabel`; optional `$schema` URI omitted so the tree stays URL-free).
+- Added `--format sarif` (deterministic SARIF 2.1.0 output preserving every zero-echo and `NAME_WITHHELD` invariant; with every property GitHub code scanning requires: `$schema`, rule descriptions and help, a region and a stable `partialFingerprints`; a relative input path is kept in `artifactLocation.uri`, an absolute one is cut to the file name).
 - Added stream-aware `--version` and atomic `--output` writes via temporary file and rename (refusing symlinks and non-regular files, preserving existing file modes or `0o644 & ~umask`).
 - Added PEP 561 `py.typed`, `Dockerfile`, `.dockerignore`, `.gitignore`, SPDX `Apache-2.0` metadata (`license-files = ["LICENSE", "NOTICE"]`), and `examples/adoption.md`.
 - Expanded test suite with SARIF 2.1.0 invariants, 500-server scale & determinism, and all 10 secret shapes verified never echoed across JSON, Markdown, and SARIF.

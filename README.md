@@ -167,6 +167,9 @@ docker run --rm -v "$PWD:/data:ro" access-path-audit --mcp /data/mcp.json --form
 - JSON only. TOML and YAML configs are not read; convert them or declare the servers in a JSON file.
 - Shape detection covers common credential prefixes and is deliberately conservative to avoid echoing anything.
 - Tiers for MCP servers are your own rating. The tool does not infer what a server can do.
+- SARIF names a file by the path you typed when that path is relative and stays below the current folder, so run it from the root of the
+  repository. For an absolute path, or one with `..`, only the file name is written, and a code-scanning alert then does not open the
+  right file. Every result points at line 1: the tool reads structure, not lines.
 - Static view of the files given: it does not know what is running, and it does not read provider-side permissions.
 
 ## Development

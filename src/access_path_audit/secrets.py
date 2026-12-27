@@ -100,7 +100,7 @@ def printable(name: str, values) -> str:
     values = values if isinstance(values, _Spellings) else _Spellings(values)
     if any(part in values for part in parts) or any(values.inside(low) for low in lows):
         return WITHHELD
-    if not shape_class(name) and _RANDOM_PART.search(name):
+    if not shape_class(name) and (_RANDOM_PART.search(name) or shape_class(unicodedata.normalize("NFKC", unquote(name)))):
         return WITHHELD
     return "".join(char if char.isprintable() and char not in "`|" else "?" for char in name)  # it stands in a table cell
 

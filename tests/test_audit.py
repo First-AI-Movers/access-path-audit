@@ -1126,7 +1126,9 @@ def test_adoption_examples_exist_and_stay_url_free():
     adoption = Path(__file__).resolve().parents[1] / "examples" / "adoption.md"
     text = adoption.read_text(encoding="utf-8")
     assert "SARIF" in text and "pre-commit" in text and "docker run" in text
-    assert "pip install access-path-audit" in text and "pip install ." not in text
+    # The name is not registered on a package index, so no example may install it by name.
+    assert "pip install access-path-audit" not in text
+    assert "pip install ./.access-path-audit" in text and "ref: FULL_40_CHARACTER_COMMIT_SHA" in text
     assert "http://" not in text and "https://" not in text
 
 
@@ -1176,3 +1178,64 @@ def test_output_refuses_symlink_fifo_and_preserves_mode(tmp_path):
     fifo = tmp_path / "pipe.json"
     os.mkfifo(fifo)
     assert run(["--mcp", str(cfg), "--today", TODAY, "--output", str(fifo)])[0] == 3
+
+
+def _sarif_results(argv):
+    code, out, err = run([*argv, "--today", TODAY, "--format", "sarif"])
+    assert code == 0 and err == ""
+    return json.loads(out)
+
+
+def test_sarif_has_every_property_github_code_scanning_requires(tmp_path):
+    cfg = write(tmp_path, "c.json", {"mcpServers": {n: {"command": "npx", "args": ["p@latest"]} for n in ("a", "b")}})
+    document = _sarif_results(["--mcp", str(cfg)])
+    assert document["$schema"].endswith("sarif-2.1.0.json") and document["version"] == "2.1.0"
+    for rule in document["runs"][0]["tool"]["driver"]["rules"]:
+        assert rule["id"] and all(rule[key]["text"] for key in ("shortDescription", "fullDescription", "help"))
+    results = document["runs"][0]["results"]
+    for result in results:
+        place = result["locations"][0]["physicalLocation"]
+        assert result["message"]["text"] and place["artifactLocation"]["uri"]
+        assert set(place["region"]) == {"startLine", "startColumn", "endLine", "endColumn"}
+    prints = [result["partialFingerprints"]["accessPathFinding/v1"] for result in results]
+    assert len(set(prints)) == len(prints) == 2
+
+
+def test_sarif_keeps_a_relative_path_and_never_an_absolute_one(tmp_path, monkeypatch):
+    (tmp_path / "sub").mkdir()
+    write(tmp_path / "sub", "deep.json", {"projects": {"/x": {"mcpServers": {"s": {"command": "npx", "args": ["p@latest"]}}}}})
+    monkeypatch.chdir(tmp_path / "sub")
+    seen = {}
+    for typed in ("../sub/deep.json", str(tmp_path / "sub" / "deep.json")):
+        seen[typed] = _sarif_results(["--mcp", typed])
+    monkeypatch.chdir(tmp_path)
+    for typed in ("sub/deep.json", "sub", "./sub/deep.json"):
+        seen[typed] = _sarif_results(["--mcp", typed])
+    uris = {typed: d["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] for typed, d in seen.items()}
+    assert set(uris.values()) == {"deep.json", "sub/deep.json"}
+    assert all((uri == "sub/deep.json") == (not typed.startswith(("/", ".."))) for typed, uri in uris.items())
+
+
+@pytest.mark.parametrize("name", ["cfg#2", "cfg:project-1", "NOTE#7"])
+def test_sarif_uri_keeps_a_file_name_that_looks_like_a_label(tmp_path, name):
+    from urllib.parse import unquote
+    cfg = write(tmp_path, name, {"mcpServers": {"s": {"command": "npx", "args": ["p@latest"]}}})
+    result = _sarif_results(["--mcp", str(cfg)])["runs"][0]["results"][0]
+    assert unquote(result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]) == name
+
+
+def test_sarif_path_that_holds_a_stored_credential_is_cut(tmp_path, monkeypatch):
+    secret = "hunter" + "Two" + "9000"
+    (tmp_path / secret).mkdir()
+    write(tmp_path / secret, "c.json", {"mcpServers": {"s": {"command": "node", "args": ["s.js"], "env": {"DB_PASSWORD": secret}}}})
+    monkeypatch.chdir(tmp_path)
+    assert secret not in json.dumps(_sarif_results(["--mcp", f"{secret}/c.json"]))
+
+
+@pytest.mark.parametrize("disguise", [lambda t: t.replace("_", "%5F"), lambda t: chr(ord(t[0]) + 0xFEE0) + t[1:]])
+def test_a_disguised_token_shape_in_a_server_name_is_withheld(tmp_path, disguise):
+    token = "gh" + "p_" + "abcdefghij" * 4
+    cfg = write(tmp_path, "c.json", {"mcpServers": {disguise(token): {"command": "npx", "args": ["p@latest"]}}})
+    for fmt in ("json", "markdown", "sarif"):
+        code, out, _ = run(["--mcp", str(cfg), "--today", TODAY, "--format", fmt])
+        assert code == 0 and "abcdefghij" not in out and "NAME_WITHHELD" in out

@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import __version__, census, credentials, mcp
+from . import __version__, census, credentials, mcp, secrets
 
 MAX_BYTES = 2 * 1024 * 1024
 EXIT_OK, EXIT_FINDINGS, EXIT_USAGE, EXIT_UNREADABLE, EXIT_OUTPUT_REFUSED = 0, 1, 2, 3, 4
@@ -82,10 +82,17 @@ def _tiers(path):
     return {str(k): v for k, v in document.items()}
 
 
-def collect(mcp_paths, declaration_paths, tiers, today):
-    rows, values, read, skipped = [], set(), 0, 0
+def _relative(path):
+    """``path`` as typed when it stays below the current folder, else None, so that no host path is reported."""
+    return None if path.is_absolute() or ".." in path.parts else path.as_posix()
+
+
+def collect(mcp_paths, declaration_paths, tiers, today, uris=None):
+    """The report document. ``uris``, when given, is filled with the relative path or the name behind each source label."""
+    rows, values, read, skipped, places = [], set(), 0, 0, {}
     for number, (path, label) in enumerate(_labels(_expand(mcp_paths)), 1):
         document = _load(path)
+        places[label] = path
         try:
             servers = mcp.extract_servers(document)
         except mcp.ServersUnreadable:
@@ -104,6 +111,11 @@ def collect(mcp_paths, declaration_paths, tiers, today):
             rows.append(credentials.declaration_row(label, _load(path), today))
         except credentials.DeclarationRefused as error:
             raise SourceUnreadable(str(error)) from None
+    if uris is not None:
+        known = secrets.spellings(values)
+        for label, path in places.items():
+            typed = _relative(path)
+            uris[label] = typed if typed and secrets.printable(typed, known) == typed else secrets.printable(path.name, known)
     return census.build(rows, {"read": read, "skipped": skipped}, today, values)
 
 
@@ -187,11 +199,12 @@ def _main(argv, *, stdout, stderr):
         _say("USAGE_NO_INPUT: give --mcp and/or --declarations", stderr)
         return EXIT_USAGE
     try:
-        document = collect(args.mcp, args.declarations, _tiers(args.tiers), today)
+        uris: dict = {}
+        document = collect(args.mcp, args.declarations, _tiers(args.tiers), today, uris)
         if args.format == "markdown":
             text = census.render_markdown(document, args.top)
         elif args.format == "sarif":
-            text = census.render_sarif(document)
+            text = census.render_sarif(document, uris)
         else:
             text = census.render_json(document)
     except SourceUnreadable as error:
