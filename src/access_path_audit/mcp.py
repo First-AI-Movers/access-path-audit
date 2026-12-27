@@ -15,7 +15,7 @@ ENV_BREADTH_THRESHOLD = 8
 BROWSER_RE = re.compile(r"browser|chrome|computer-use|playwright|puppeteer|selenium", re.I)
 SHELLS = {"sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "cmd", "powershell", "pwsh"}
 SHELL_EXEC_FLAGS = {"-c", "-lc", "-ic", "-ilc", "/c", "/k", "-command", "-encodedcommand"}
-PIPE_TO_SHELL = re.compile(r"\|\s*(?:sudo\s+)?(?:sh|bash|zsh)\b")
+PIPE_TO_SHELL = re.compile(r"\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ash|ksh|fish)\b")
 SHELL_META = re.compile(r"[;&|`]|\$\(|&&|\|\|")
 LOOPBACK = {"localhost", "127.0.0.1", "::1", "[::1]"}
 EXACT_SEMVER = re.compile(r"^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
@@ -91,18 +91,40 @@ def _scan_pairs(pairs, location, findings):
     return references
 
 
+def _scan_env_assignment(assignment, findings):
+    key, _, value = assignment.partition("=")
+    if not key or not value or secrets.is_reference(value):
+        return
+    if secrets.shape_class(value):
+        findings.append(_finding("high", "SECRET_SHAPED_LITERAL", "args", key, secrets.shape_class(value)))
+    elif secrets.secret_named(key):
+        findings.append(_finding("medium", "SECRET_NAMED_LITERAL", "args", key))
+
+
 def _scan_args(argv, findings):
     """Arguments after the launcher. A flag named like a secret, or a secret shape, is a finding by flag or position."""
     pending = None
+    pending_env = False
     for index, arg in enumerate(argv):
         if index == 0:
             continue
         text = str(arg)
+        if pending_env:
+            pending_env = False
+            if "=" in text and not text.startswith("-"):
+                _scan_env_assignment(text, findings)
+                continue
         if pending is not None:
             flag, pending = pending, None
             if not text.startswith("-") and not secrets.is_reference(text):
                 findings.append(_finding("medium", "SECRET_NAMED_LITERAL", "args", flag))
                 continue
+        if text in ("-e", "--env"):
+            pending_env = True
+            continue
+        if text.startswith("--env=") and "=" in text[len("--env="):]:
+            _scan_env_assignment(text[len("--env="):], findings)
+            continue
         if text.startswith("-") and "=" in text:
             flag, _, value = text.partition("=")
             if secrets.shape_class(value):
@@ -147,12 +169,31 @@ def _first_positional(args, value_flags=()):
 def _package_arg(argv, subcommands, from_flags):
     """The package or image argument after the runner's own subcommand tokens and flags, else None."""
     rest = list(argv[1:])
-    for token in subcommands:  # each subcommand token must appear before the package
-        if token in rest:
-            rest = rest[rest.index(token) + 1:]
-            break
-    else:
-        if subcommands:
+    if subcommands:
+        # Match an exact ordered subcommand sequence when multi-token (e.g. "uv tool run"),
+        # or any one alias token when single-choice runners pass alternatives (e.g. pnpm "dlx"|"exec").
+        matched = False
+        if len(subcommands) > 1 and subcommands[0] in ("tool",):
+            pos = 0
+            temp = rest
+            all_ok = True
+            for token in subcommands:
+                if token in temp:
+                    pos = temp.index(token) + 1
+                    temp = temp[pos:]
+                else:
+                    all_ok = False
+                    break
+            if all_ok:
+                rest = temp
+                matched = True
+        else:
+            for token in subcommands:
+                if token in rest:
+                    rest = rest[rest.index(token) + 1:]
+                    matched = True
+                    break
+        if not matched:
             return None
     for index, arg in enumerate(rest):
         if arg in from_flags and index + 1 < len(rest):
@@ -165,7 +206,7 @@ def _package_arg(argv, subcommands, from_flags):
 def _node_pin(spec):
     if spec.startswith(("./", "../", "/", "~", ".\\")) or re.match(r"^[A-Za-z]:[\\/]", spec):
         return None  # a local path is not a registry launch
-    if spec.startswith(("git+", "http://", "https://", "github:")):
+    if spec.startswith(("git+", "http://", "https://", "github:", "gitlab:", "bitbucket:")):
         return None if GIT_SHA_FRAGMENT.search(spec) else ("url", "unpinned-url")
     if spec.startswith("@"):
         name, sep, version = spec[1:].partition("@")
@@ -259,6 +300,9 @@ def _scan_url(url, findings):
             findings.append(_finding("medium", "SECRET_NAMED_LITERAL", "url", key))
         elif secrets.shape_class(value):
             findings.append(_finding("high", "SECRET_SHAPED_LITERAL", "url", key, secrets.shape_class(value)))
+    if not host and parts.scheme in ("http", "ws", "https", "wss"):
+        findings.append(_finding("low", "MALFORMED_URL", "url"))
+        return None
     if parts.scheme in ("http", "ws") and host not in LOOPBACK:
         findings.append(_finding("high", "REMOTE_NO_TLS", "url", detail=parts.scheme))
     return host or None
@@ -294,7 +338,10 @@ def audit_server(source, name, entry, tier=None):
         findings.append(_finding("low", "MALFORMED_ENTRY", "entry", detail="not-an-object"))
         return row, findings
     command = entry.get("command")
-    args = entry.get("args") if isinstance(entry.get("args"), list) else []
+    raw_args = entry.get("args")
+    args = raw_args if isinstance(raw_args, list) else []
+    if raw_args is not None and not isinstance(raw_args, list):
+        findings.append(_finding("low", "MALFORMED_ENTRY", "args", detail="args-not-a-list"))
     argv: list = []
     if isinstance(command, str) and command.strip():
         if args:

@@ -1,6 +1,6 @@
 # Disclosure review (before this repository goes public)
 
-Reviewed 2026-12-24 on the staged tree, version 0.1.0. The review looks for anything that must not become public: host
+Reviewed 2026-12-27 on version 1.0.0. The review looks for anything that must not become public: host
 names and addresses, filesystem paths, references to private trackers, credentials, e-mail addresses and internal
 names. A hit is either fixed or explained below.
 

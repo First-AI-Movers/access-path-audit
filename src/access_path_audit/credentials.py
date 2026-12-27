@@ -26,10 +26,35 @@ class DeclarationRefused(Exception):
 def parse_date(text, field):
     if text is None:
         return None
-    try:
-        return datetime.date.fromisoformat(str(text)[:10])
-    except ValueError:
-        raise DeclarationRefused(f"DECLARATION_DATE_INVALID:{field}") from None
+    if not isinstance(text, str):
+        raise DeclarationRefused(f"DECLARATION_DATE_INVALID:{field}")
+    raw = text.strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        try:
+            return datetime.date.fromisoformat(raw)
+        except ValueError:
+            raise DeclarationRefused(f"DECLARATION_DATE_INVALID:{field}") from None
+    if re.match(r"^\d{4}-\d{2}-\d{2}[T ]", raw):
+        try:
+            return datetime.datetime.fromisoformat(raw.replace("Z", "+00:00")).date()
+        except ValueError:
+            raise DeclarationRefused(f"DECLARATION_DATE_INVALID:{field}") from None
+    raise DeclarationRefused(f"DECLARATION_DATE_INVALID:{field}")
+
+
+def _scan_declaration_node(node, field_label):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            key_str = str(key)
+            if VALUE_FIELDS.match(key_str):
+                raise DeclarationRefused(f"DECLARATION_CARRIES_VALUE_FIELD:{key_str}")
+            child_label = key_str if field_label is None and key_str in KNOWN_FIELDS else (field_label or "unknown-field")
+            _scan_declaration_node(value, child_label)
+    elif isinstance(node, list):
+        for item in node:
+            _scan_declaration_node(item, field_label or "unknown-field")
+    elif isinstance(node, str) and secrets.shape_class(node):
+        raise DeclarationRefused(f"DECLARATION_SECRET_SHAPE:{field_label or 'unknown-field'}")
 
 
 def age_days(date, today):
@@ -41,11 +66,7 @@ def declaration_row(source, document, today):
         raise DeclarationRefused("DECLARATION_NOT_AN_OBJECT")
     if document.get("schema", SCHEMA) != SCHEMA:
         raise DeclarationRefused("DECLARATION_SCHEMA_UNSUPPORTED")
-    for key, value in document.items():
-        if VALUE_FIELDS.match(str(key)):
-            raise DeclarationRefused(f"DECLARATION_CARRIES_VALUE_FIELD:{key}")
-        if isinstance(value, str) and secrets.shape_class(value):
-            raise DeclarationRefused(f"DECLARATION_SECRET_SHAPE:{key if key in KNOWN_FIELDS else 'unknown-field'}")
+    _scan_declaration_node(document, None)
     name = document.get("name")
     tier = document.get("tier")
     if not isinstance(name, str) or not NAME_RE.match(name):

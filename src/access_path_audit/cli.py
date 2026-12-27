@@ -4,10 +4,12 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
-from . import census, credentials, mcp
+from . import __version__, census, credentials, mcp
 
 MAX_BYTES = 2 * 1024 * 1024
 EXIT_OK, EXIT_FINDINGS, EXIT_USAGE, EXIT_UNREADABLE, EXIT_OUTPUT_REFUSED = 0, 1, 2, 3, 4
@@ -87,12 +89,13 @@ def _parser():
     parser.add_argument("--declarations", action="append", default=[], metavar="PATH",
                         help="a credential declaration JSON file, or a directory of them (repeatable)")
     parser.add_argument("--tiers", metavar="FILE", help='JSON {"server-name": "T0".."T3"}; unlisted servers are UNRATED')
-    parser.add_argument("--format", choices=("json", "markdown"), default="json")
+    parser.add_argument("--format", choices=("json", "markdown", "sarif"), default="json")
     parser.add_argument("--today", metavar="YYYY-MM-DD", help="the as-of date (default: the system date)")
     parser.add_argument("--top", type=int, default=10, help="rows in the markdown ranking (default 10)")
     parser.add_argument("--fail-on", choices=tuple(FAIL_ON), default="none",
                         help="exit 1 when a finding is at or above this severity (default: never)")
     parser.add_argument("--output", metavar="FILE", help="write the report here instead of stdout")
+    parser.add_argument("--version", action="store_true", help="print the tool version and exit")
     return parser
 
 
@@ -100,18 +103,29 @@ def main(argv=None, *, stdout=None, stderr=None):
     stdout, stderr = stdout or sys.stdout, stderr or sys.stderr
     try:
         args = _parser().parse_args(argv)
+        if args.version:
+            stdout.write(f"access-path-audit {__version__}\n")
+            return EXIT_OK
         today = datetime.date.fromisoformat(args.today) if args.today else datetime.date.today()
     except SystemExit as error:
         return EXIT_OK if error.code in (0, None) else EXIT_USAGE
     except ValueError:
         print("USAGE_INVALID_DATE", file=stderr)
         return EXIT_USAGE
+    if args.top < 1:
+        print("USAGE_INVALID_TOP: --top must be at least 1", file=stderr)
+        return EXIT_USAGE
     if not args.mcp and not args.declarations:
         print("USAGE_NO_INPUT: give --mcp and/or --declarations", file=stderr)
         return EXIT_USAGE
     try:
         document = collect(args.mcp, args.declarations, _tiers(args.tiers), today)
-        text = census.render_markdown(document, args.top) if args.format == "markdown" else census.render_json(document)
+        if args.format == "markdown":
+            text = census.render_markdown(document, args.top)
+        elif args.format == "sarif":
+            text = census.render_sarif(document)
+        else:
+            text = census.render_json(document)
     except SourceUnreadable as error:
         print(f"AUDIT_REFUSED {error}", file=stderr)
         return EXIT_UNREADABLE
@@ -119,9 +133,21 @@ def main(argv=None, *, stdout=None, stderr=None):
         print(f"AUDIT_REFUSED {error}", file=stderr)
         return EXIT_OUTPUT_REFUSED
     if args.output:
+        target = Path(args.output)
+        tmp_path: Path | None = None
         try:
-            Path(args.output).write_text(text, encoding="utf-8")
+            fd, tmp_name = tempfile.mkstemp(prefix=".access-path-audit-", dir=str(target.parent))
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(tmp_path, target)
+            tmp_path = None
         except OSError:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             print("AUDIT_REFUSED OUTPUT_UNWRITABLE", file=stderr)
             return EXIT_UNREADABLE
     else:

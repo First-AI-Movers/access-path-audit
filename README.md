@@ -32,11 +32,12 @@ access-path-audit --mcp ./configs/ --declarations ./declarations/ --tiers tiers.
 | `--mcp PATH` | An MCP config JSON file, or a directory of them (`*.json`, not recursive). Repeatable. |
 | `--declarations PATH` | A credential declaration file or directory (schema below). Repeatable. |
 | `--tiers FILE` | Optional JSON `{"server-name": "T0".."T3"}` rating your MCP servers. Unlisted servers are `UNRATED` and ranked as the widest, never as free. |
-| `--format json\|markdown` | Default `json`. |
+| `--format json\|markdown\|sarif` | Default `json`. `sarif` emits deterministic SARIF 2.1.0 for code-scanning tools. |
 | `--today YYYY-MM-DD` | The as-of date, for reproducible output. Default: the system date. |
-| `--top N` | Rows in the markdown ranking (default 10). |
+| `--top N` | Rows in the markdown ranking (default 10; must be at least 1). |
 | `--fail-on none\|low\|medium\|high` | Exit 1 when a finding is at or above that severity. Default `none`. |
-| `--output FILE` | Write the report to this file instead of stdout. |
+| `--output FILE` | Write the report atomically to this file instead of stdout. |
+| `--version` | Print the tool version and exit 0. |
 
 ### Exit codes
 
@@ -44,7 +45,7 @@ access-path-audit --mcp ./configs/ --declarations ./declarations/ --tiers tiers.
 |---|---|
 | 0 | The audit was built and written (and, with `--fail-on`, no finding reached the threshold). |
 | 1 | `--fail-on` threshold reached. |
-| 2 | Usage error (no input, bad date, unknown option). |
+| 2 | Usage error (no input, bad date, `--top < 1`, unknown option). |
 | 3 | A source is unreadable, too large (over 2 MiB), not JSON, or a declaration is refused. Never a partial pass. |
 | 4 | The output itself carried a secret shape and was refused. |
 
@@ -141,6 +142,13 @@ Findings (class and key name only; a value is never read into this report):
 Unread sources: last-used time; provider-side permissions of each credential; live per-host MCP configuration beyond the files given
 
 A test pins this section to the tool's real output, so it cannot drift.
+
+## Run with Docker
+
+```bash
+docker build -t access-path-audit .
+docker run --rm -v "$PWD:/data:ro" access-path-audit --mcp /data/mcp.json --format markdown
+```
 
 ## Limits
 

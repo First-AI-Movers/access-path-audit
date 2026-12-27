@@ -92,6 +92,65 @@ def assert_names_only(node):
         raise OutputRefused("SECRET_SHAPE_IN_OUTPUT")
 
 
+def render_sarif(document):
+    """Render findings as deterministic SARIF 2.1.0 (zero secrets, zero host paths)."""
+    level_map = {"high": "error", "medium": "warning", "low": "note", "info": "note"}
+    rule_ids = sorted({f["class"] for f in document["findings"]})
+    rules = [
+        {
+            "id": rid,
+            "name": rid,
+            "shortDescription": {"text": f"access-path-audit finding class: {rid}"},
+        }
+        for rid in rule_ids
+    ]
+    results = []
+    for f in document["findings"]:
+        loc_parts = [f["location"]]
+        if f.get("key"):
+            loc_parts.append(f"key={f['key']}")
+        if f.get("detail"):
+            loc_parts.append(f["detail"])
+        results.append({
+            "ruleId": f["class"],
+            "level": level_map.get(f["severity"], "note"),
+            "message": {"text": f"{f['id']}: {f['class']} ({', '.join(loc_parts)})"},
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": f["source"]},
+                }
+            }],
+            "properties": {
+                "severity": f["severity"],
+                "id": f["id"],
+                "rowClass": f["row_class"],
+                "location": f["location"],
+            },
+        })
+    sarif = {
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "access-path-audit",
+                    "version": "1.0.0",
+                    "rules": rules,
+                }
+            },
+            "results": results,
+            "properties": {
+                "schema": document["schema"],
+                "as_of": document["as_of"],
+                "access_paths": document["counts"]["access_paths"],
+                "findings": document["counts"]["findings"],
+            },
+        }],
+    }
+    out = json.dumps(sarif, indent=1, sort_keys=True) + "\n"
+    assert_names_only(out)
+    return out
+
+
 def render_json(document):
     out = json.dumps(document, indent=1, sort_keys=True) + "\n"
     assert_names_only(out)

