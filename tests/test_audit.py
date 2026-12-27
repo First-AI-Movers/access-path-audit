@@ -378,3 +378,191 @@ def test_sarif_output_is_valid_deterministic_and_secret_free(tmp_path):
     hostile = write(tmp_path, "h.json", {"mcpServers": {token: {"command": "node", "args": ["s.js"]}}})
     code_h, out_h, err_h = run(["--mcp", str(hostile), "--today", TODAY, "--format", "sarif"])
     assert code_h == 4 and out_h == "" and token not in err_h
+
+
+def _synthetic_secret_samples():
+    # Built from fragments at runtime so no token-shaped literal is stored in the file.
+    return {
+        "aws_access_key": "AK" + "IA" + "IOSFODNN7EXAMPLE",
+        "slack_token": "xox" + "b-" + "1234567890-1234567890-abcdef",
+        "api_key_sk": "sk" + "-" + "AbCdEfGhIjKlMnOpQrStUvWx",
+        "google_api_key": "AI" + "za" + "0123456789abcdefghijklmnopqrstuvwxy",
+        "stripe_key": "sk" + "_live_" + "0123456789abcdef0123",
+        "npm_token": "npm" + "_" + "a1b2c3d4e5f6" * 3,
+        "jwt": "eyJ" + "hbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0In0" + "." + "signatureValueHere",
+        "private_key_block": "-----BEGIN " + "RSA PRIVATE KEY-----",
+        "bearer_literal": "Bearer " + "opaqueTokenValue123456",
+        "url_userinfo": "https://" + "alice:supersecret@" + "svc.example.test/api",
+    }
+
+
+@pytest.mark.parametrize("expected_shape", [
+    "aws_access_key", "slack_token", "api_key_sk", "google_api_key", "stripe_key",
+    "npm_token", "jwt", "private_key_block", "bearer_literal", "url_userinfo",
+])
+def test_all_secret_shapes_detected_and_never_echoed(tmp_path, expected_shape):
+    sample = _synthetic_secret_samples()[expected_shape]
+    assert secrets.shape_class(sample) == expected_shape
+    cfg = write(tmp_path, "s.json", {"mcpServers": {"srv": {"command": "node", "args": ["s.js"],
+                                                              "env": {"CFG": sample}}}})
+    for fmt in ("json", "markdown", "sarif"):
+        code, out, err = run(["--mcp", str(cfg), "--today", TODAY, "--format", fmt])
+        assert code == 0 and err == ""
+        assert sample not in out
+
+
+def test_scale_500_servers_deterministic_and_host_path_free(tmp_path):
+    projects = {}
+    for p_idx in range(25):
+        servers = {
+            f"srv-{p_idx:02d}-{s_idx:02d}": {
+                "command": "npx",
+                "args": ["-y", f"@example/pkg-{s_idx}@1.0.{s_idx}" if s_idx % 2 == 0 else f"@example/pkg-{s_idx}@latest"],
+            }
+            for s_idx in range(20)
+        }
+        projects[f"/secret/host/path/project-{p_idx}"] = {"mcpServers": servers}
+    cfg = write(tmp_path, "large.json", {"projects": projects})
+    code1, out1, err1 = run(["--mcp", str(cfg), "--today", TODAY, "--format", "json"])
+    code2, out2, _ = run(["--mcp", str(cfg), "--today", TODAY, "--format", "json"])
+    assert code1 == 0 and code2 == 0 and err1 == "" and out1 == out2
+    assert "/secret/host/path" not in out1
+    doc = json.loads(out1)
+    assert doc["counts"]["access_paths"] == 500
+    assert doc["counts"]["findings"] == 250
+    code_s, out_s, _ = run(["--mcp", str(cfg), "--today", TODAY, "--format", "sarif"])
+    assert code_s == 0
+    sarif = json.loads(out_s)
+    rule_ids = {r["id"] for r in sarif["runs"][0]["tool"]["driver"]["rules"]}
+    assert len(sarif["runs"][0]["results"]) == 250
+    assert all(res["ruleId"] in rule_ids for res in sarif["runs"][0]["results"])
+    assert all("/" not in res["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+               for res in sarif["runs"][0]["results"])
+
+
+def test_deeply_nested_declaration_secrets_and_value_fields_refused():
+    today = credentials.parse_date(TODAY, "t")
+    nested_value = {"name": "deep", "tier": "read"}
+    cursor = nested_value
+    for i in range(8):
+        nxt = {}
+        cursor[f"level_{i}"] = nxt
+        cursor = nxt
+    cursor["api_key"] = "hidden"
+    with pytest.raises(credentials.DeclarationRefused, match="DECLARATION_CARRIES_VALUE_FIELD:api_key"):
+        credentials.declaration_row("deep.json", nested_value, today)
+
+    nested_shape = {"name": "deep", "tier": "read", "notes": [[[[fake_github_token()]]]]}
+    with pytest.raises(credentials.DeclarationRefused, match="DECLARATION_SECRET_SHAPE:notes"):
+        credentials.declaration_row("deep.json", nested_shape, today)
+
+
+def test_non_utf8_bom_empty_and_broken_symlink_fail_closed(tmp_path):
+    bad_utf8 = tmp_path / "bad-utf8.json"
+    bad_utf8.write_bytes(b"\xff\xfe\x00\x01")
+    assert run(["--mcp", str(bad_utf8)])[0] == 3
+
+    empty = tmp_path / "empty.json"
+    empty.write_text("", encoding="utf-8")
+    assert run(["--mcp", str(empty)])[0] == 3
+
+    broken = tmp_path / "broken.json"
+    broken.symlink_to(tmp_path / "does-not-exist.json")
+    assert run(["--mcp", str(broken)])[0] == 3
+
+    arr = write(tmp_path, "arr.json", [1, 2, 3])
+    code, out, _ = run(["--mcp", str(arr), "--today", TODAY])
+    assert code == 0 and json.loads(out)["counts"]["files_without_servers"] == 1
+
+
+def test_additional_runners_windows_names_ipv6_loopback_and_ranking():
+    for cmd, args in [
+        ("pnpm", ["dlx", "some-pkg"]),
+        ("yarn", ["dlx", "some-pkg"]),
+        ("bunx", ["some-pkg"]),
+        ("bun", ["x", "some-pkg"]),
+        ("npm", ["exec", "some-pkg"]),
+        ("pipx", ["run", "some-pkg"]),
+        ("podman", ["run", "org/img"]),
+        ("nerdctl", ["run", "org/img:latest"]),
+        ("NPX.CMD", ["some-pkg"]),
+    ]:
+        _, found = audit({"command": cmd, "args": args})
+        assert any(f["class"] == "UNPINNED_LAUNCH" for f in found), (cmd, args)
+
+    _, ipv6_loop = audit({"url": "http://" + "[::1]:8080/mcp"})
+    assert not any(f["class"] == "REMOTE_NO_TLS" for f in ipv6_loop)
+
+    _, bad_port = audit({"url": "https://svc.example.test:99999/mcp"})
+    assert any(f["class"] == "MALFORMED_URL" for f in bad_port)
+
+    _, q_secret = audit({"url": "https://svc.example.test/mcp?t=" + fake_sk_key()})
+    assert any(f["class"] == "SECRET_SHAPED_LITERAL" and f["location"] == "url" for f in q_secret)
+
+    # Ranking: IDLE_DAYS beats ROTATION_AGE_PROXY beats NO_AGE_EVIDENCE
+    today = credentials.parse_date(TODAY, "t")
+    r_idle = credentials.declaration_row("a.json", {"name": "idle-one", "tier": "read", "last_used_at": "2026-12-01"}, today)
+    r_rot = credentials.declaration_row("b.json", {"name": "rot-one", "tier": "admin", "rotated_at": "2025-01-01"}, today)
+    r_none = audit({"command": "node", "args": ["s.js"]}, name="no-age", tier="T3")
+    doc = census.build([r_none, r_rot, r_idle], {"read": 3, "skipped": 0}, today)
+    assert [r["rank_basis"] for r in doc["rows"]] == ["IDLE_DAYS", "ROTATION_AGE_PROXY", "NO_AGE_EVIDENCE"]
+
+    # Boundary: expires_at == today is NOT expired yet
+    _, f_eq = credentials.declaration_row("c.json", {"name": "eq", "tier": "read", "expires_at": TODAY,
+                                                       "rotated_at": TODAY}, today)
+    assert not any(f["class"] == "EXPIRED_STILL_DECLARED" for f in f_eq)
+
+
+def test_fail_on_all_thresholds(tmp_path):
+    cfg = write(tmp_path, "med.json", {"mcpServers": {"a": {"command": "npx", "args": ["pkg@latest"]}}})
+    assert run(["--mcp", str(cfg), "--today", TODAY, "--fail-on", "none"])[0] == 0
+    assert run(["--mcp", str(cfg), "--today", TODAY, "--fail-on", "low"])[0] == 1
+    assert run(["--mcp", str(cfg), "--today", TODAY, "--fail-on", "medium"])[0] == 1
+    assert run(["--mcp", str(cfg), "--today", TODAY, "--fail-on", "high"])[0] == 0
+
+
+def test_adoption_examples_exist_and_stay_url_free():
+    adoption = Path(__file__).resolve().parents[1] / "examples" / "adoption.md"
+    text = adoption.read_text(encoding="utf-8")
+    assert "SARIF" in text and "pre-commit" in text and "docker run" in text
+    assert "http://" not in text and "https://" not in text
+
+
+def test_high_entropy_literal_flagged_without_echo(tmp_path):
+    # Deterministic mixed-case alphanumeric+symbol string >= 32 chars with entropy >= 4.2
+    val = "Ab9Cd2Ef7Gh4Ij0Kl5Mn8Op3Qr6St1UvWxYz+/"
+    assert secrets.high_entropy(val)
+    cfg = write(tmp_path, "he.json", {"mcpServers": {"s": {"command": "node", "args": ["s.js"], "env": {"MISC": val}}}})
+    for fmt in ("json", "markdown", "sarif"):
+        code, out, err = run(["--mcp", str(cfg), "--today", TODAY, "--format", fmt])
+        assert code == 0 and err == "" and val not in out
+    assert "HIGH_ENTROPY_LITERAL" in run(["--mcp", str(cfg), "--today", TODAY])[1]
+
+
+@pytest.mark.parametrize("ref_value", ["$MY_KEY", "${MY_KEY}", "{env:MY_KEY}", "%MY_KEY%", "<MY_KEY>", "$(get-key)"])
+def test_reference_formats_counted_not_flagged(ref_value):
+    row, found = audit({"command": "node", "args": ["s.js"], "env": {"API_KEY": ref_value}})
+    assert row["env_references"] == 1
+    assert not any(f["class"] in ("SECRET_NAMED_LITERAL", "SECRET_SHAPED_LITERAL") for f in found)
+
+
+def test_markdown_top_limits_rows_and_clean_sarif_empty(tmp_path):
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    code, md, _ = run(["--mcp", str(examples / "mcp.json"), "--declarations", str(examples / "declarations"),
+                       "--tiers", str(examples / "tiers.json"), "--today", TODAY, "--format", "markdown", "--top", "2"])
+    assert code == 0
+    assert "| 2 |" in md and "| 3 |" not in md
+
+    clean = write(tmp_path, "clean.json", {"mcpServers": {"a": {"command": "node", "args": ["s.js"]}}})
+    code_s, out_s, _ = run(["--mcp", str(clean), "--today", TODAY, "--format", "sarif"])
+    assert code_s == 0
+    sarif = json.loads(out_s)
+    assert sarif["runs"][0]["results"] == [] and sarif["runs"][0]["tool"]["driver"]["rules"] == []
+
+
+def test_scalar_null_json_and_unusable_declaration_types(tmp_path):
+    null_cfg = write(tmp_path, "null.json", None)
+    code, out, _ = run(["--mcp", str(null_cfg), "--today", TODAY])
+    assert code == 0 and json.loads(out)["counts"]["files_without_servers"] == 1
+    bad_class = write(tmp_path, "decl.json", {"name": "k", "tier": "read", "class": "INVALID CLASS!"})
+    assert run(["--declarations", str(bad_class), "--today", TODAY])[0] == 3
