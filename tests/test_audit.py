@@ -1126,4 +1126,53 @@ def test_adoption_examples_exist_and_stay_url_free():
     adoption = Path(__file__).resolve().parents[1] / "examples" / "adoption.md"
     text = adoption.read_text(encoding="utf-8")
     assert "SARIF" in text and "pre-commit" in text and "docker run" in text
+    assert "pip install access-path-audit" in text and "pip install ." not in text
     assert "http://" not in text and "https://" not in text
+
+
+def test_sarif_uri_encodes_base_filename_and_preserves_display_label(tmp_path):
+    d1, d2 = tmp_path / "one", tmp_path / "two"
+    d1.mkdir()
+    d2.mkdir()
+    fname = "my 100% mcp.json"
+    write(d1, fname, {"projects": {"/a/b": {"mcpServers": {"s1": {"command": "npx", "args": ["p@latest"]}}}}})
+    write(d2, fname, {"mcpServers": {"s2": {"command": "npx", "args": ["q@latest"]}}})
+    code, out, err = run(["--mcp", str(d1), "--mcp", str(d2), "--today", TODAY, "--format", "sarif"])
+    assert code == 0 and err == ""
+    results = json.loads(out)["runs"][0]["results"]
+    by_id = {r["properties"]["id"]: r for r in results}
+    assert by_id["s1"]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "my%20100%25%20mcp.json"
+    assert by_id["s1"]["properties"]["sourceLabel"] == f"{fname}:project-1"
+    assert by_id["s2"]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "my%20100%25%20mcp.json"
+    assert by_id["s2"]["properties"]["sourceLabel"] == f"{fname}#2"
+
+
+def test_output_refuses_symlink_fifo_and_preserves_mode(tmp_path):
+    import os
+    import stat
+
+    cfg = write(tmp_path, "c.json", {"mcpServers": {"a": {"command": "node", "args": ["s.js"]}}})
+    # Existing 0o644 file keeps 0o644 mode after atomic overwrite
+    target = tmp_path / "report.json"
+    target.write_text("old", encoding="utf-8")
+    os.chmod(target, 0o644)
+    assert run(["--mcp", str(cfg), "--today", TODAY, "--output", str(target)])[0] == 0
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    # New file is not forced to 0o600
+    fresh = tmp_path / "fresh.json"
+    assert run(["--mcp", str(cfg), "--today", TODAY, "--output", str(fresh)])[0] == 0
+    assert stat.S_IMODE(fresh.stat().st_mode) & 0o444
+
+    # Symlink refused cleanly
+    real = tmp_path / "real.json"
+    real.write_text("keep", encoding="utf-8")
+    link = tmp_path / "link.json"
+    link.symlink_to(real)
+    assert run(["--mcp", str(cfg), "--today", TODAY, "--output", str(link)])[0] == 3
+    assert real.read_text(encoding="utf-8") == "keep"
+
+    # FIFO refused cleanly
+    fifo = tmp_path / "pipe.json"
+    os.mkfifo(fifo)
+    assert run(["--mcp", str(cfg), "--today", TODAY, "--output", str(fifo)])[0] == 3

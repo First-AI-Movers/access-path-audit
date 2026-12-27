@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import re
+from urllib.parse import quote
 
 from . import mcp, secrets
 
@@ -99,6 +101,9 @@ def assert_names_only(node):
         raise OutputRefused("SECRET_SHAPE_IN_OUTPUT")
 
 
+_DISPLAY_SUFFIX_RE = re.compile(r"(?:#\d+)?(?::project-\d+)?$")
+
+
 def render_sarif(document):
     """Render findings as deterministic SARIF 2.1.0 (zero command words/args/secrets, zero host paths)."""
     level_map = {"high": "error", "medium": "warning", "low": "note", "info": "note"}
@@ -118,13 +123,14 @@ def render_sarif(document):
             loc_parts.append(f"key={f['key']}")
         if f.get("detail"):
             loc_parts.append(f["detail"])
+        base_name = _DISPLAY_SUFFIX_RE.sub("", f["source"]) or f["source"]
         results.append({
             "ruleId": f["class"],
             "level": level_map.get(f["severity"], "note"),
             "message": {"text": f"{f['id']}: {f['class']} ({', '.join(loc_parts)})"},
             "locations": [{
                 "physicalLocation": {
-                    "artifactLocation": {"uri": f["source"]},
+                    "artifactLocation": {"uri": quote(base_name, safe="")},
                 }
             }],
             "properties": {
@@ -132,6 +138,7 @@ def render_sarif(document):
                 "id": f["id"],
                 "rowClass": f["row_class"],
                 "location": f["location"],
+                "sourceLabel": f["source"],
             },
         })
     sarif = {

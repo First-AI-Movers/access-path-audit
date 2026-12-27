@@ -204,10 +204,23 @@ def _main(argv, *, stdout, stderr):
         target = Path(args.output)
         tmp_path: Path | None = None
         try:
+            try:
+                st = target.lstat()
+            except FileNotFoundError:
+                cur = os.umask(0o022)
+                os.umask(cur)
+                mode = 0o644 & ~cur
+            else:
+                if stat.S_ISLNK(st.st_mode):
+                    raise OSError("refusing to write through a symlink")
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError("refusing to overwrite a non-regular file")
+                mode = stat.S_IMODE(st.st_mode)
             fd, tmp_name = tempfile.mkstemp(prefix=".access-path-audit-", dir=str(target.parent))
             tmp_path = Path(tmp_name)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)
+            os.chmod(tmp_path, mode)
             os.replace(tmp_path, target)
             tmp_path = None
         except (OSError, ValueError):
