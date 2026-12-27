@@ -5,6 +5,8 @@ import argparse
 import datetime
 import json
 import os
+import re
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -20,27 +22,47 @@ class SourceUnreadable(Exception):
     pass
 
 
+def _no_duplicates(pairs):
+    """A name that stands twice would drop the first block, and its findings, without a word."""
+    document = dict(pairs)
+    if len(document) != len(pairs):
+        raise SourceUnreadable("SOURCE_HAS_A_NAME_TWICE")
+    return document
+
+
+def _no_constant(_name):
+    raise ValueError  # NaN and Infinity are no JSON
+
+
 def _load(path):
     try:
-        if path.stat().st_size > MAX_BYTES:
+        with path.open("rb") as source:
+            data = source.read(MAX_BYTES + 1)  # by content, not by the size on record: a pipe has none
+        if len(data) > MAX_BYTES:
             raise SourceUnreadable("SOURCE_TOO_LARGE")
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
     except SourceUnreadable:
         raise
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # the last one: a file nested too deeply to read
         raise SourceUnreadable("SOURCE_UNREADABLE") from None
 
 
 def _expand(paths):
     files = []
     for raw in paths:
-        path = Path(raw)
-        if path.is_dir():
-            files += sorted(path.glob("*.json"))
-        elif path.is_file():
-            files.append(path)
-        else:
-            raise SourceUnreadable("SOURCE_MISSING")
+        try:
+            path = Path(raw)
+            if stat.S_ISDIR(path.stat().st_mode):
+                found = sorted(path / name for name in os.listdir(path) if name.endswith(".json"))
+                if not found:
+                    raise SourceUnreadable("FOLDER_HAS_NO_JSON_FILE")
+                files += found
+            else:
+                files.append(path)
+        except FileNotFoundError:
+            raise SourceUnreadable("SOURCE_MISSING") from None
+        except (OSError, ValueError):
+            raise SourceUnreadable("SOURCE_UNREADABLE") from None
     return files
 
 
@@ -55,33 +77,46 @@ def _tiers(path):
     if path is None:
         return {}
     document = _load(Path(path))
-    if not isinstance(document, dict) or any(v not in mcp.MCP_TIER_WEIGHT for v in document.values()):
+    if not isinstance(document, dict) or any(not isinstance(v, str) or v not in mcp.MCP_TIER_WEIGHT for v in document.values()):
         raise SourceUnreadable("TIERS_INVALID")
     return {str(k): v for k, v in document.items()}
 
 
 def collect(mcp_paths, declaration_paths, tiers, today):
-    rows, read, skipped = [], 0, 0
-    for path, label in _labels(_expand(mcp_paths)):
+    rows, values, read, skipped = [], set(), 0, 0
+    for number, (path, label) in enumerate(_labels(_expand(mcp_paths)), 1):
         document = _load(path)
-        servers = mcp.extract_servers(document)
+        try:
+            servers = mcp.extract_servers(document)
+        except mcp.ServersUnreadable:
+            raise SourceUnreadable(f"SERVER_BLOCK_IS_NOT_AN_OBJECT:mcp-file-{number}") from None
         if not servers:
             skipped += 1
             continue
         read += 1
         for suffix, name, entry in servers:
-            rows.append(mcp.audit_server(label + suffix, name, entry, tiers.get(name)))
+            row, findings, found = mcp.inspect_server(label + suffix, name, entry, tiers.get(name))
+            rows.append((row, findings))
+            values |= found
     for path, label in _labels(_expand(declaration_paths)):
         read += 1
         try:
             rows.append(credentials.declaration_row(label, _load(path), today))
         except credentials.DeclarationRefused as error:
             raise SourceUnreadable(str(error)) from None
-    return census.build(rows, {"read": read, "skipped": skipped}, today)
+    return census.build(rows, {"read": read, "skipped": skipped}, today, values)
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        """The usual message quotes the rejected word, which can be a password typed in the wrong place. Only the option is named."""
+        option = re.match(r"argument ((?:--[a-z-]+)(?=:))", message)
+        _say(self.format_usage() + f"{self.prog}: error: {'wrong or missing value for ' + option.group(1) if option else 'unknown option or word'}", sys.stderr)
+        self.exit(EXIT_USAGE)
 
 
 def _parser():
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="access-path-audit",
         description="Read-only audit of MCP server configs and credential declarations. Names and structure only.")
     parser.add_argument("--mcp", action="append", default=[], metavar="PATH",
@@ -99,24 +134,57 @@ def _parser():
     return parser
 
 
+def _say(message, stream):
+    """One line on the error stream. When it cannot be written, the exit code still tells the result."""
+    try:
+        print(message, file=stream or open(os.devnull, "w"), flush=True)
+    except (OSError, ValueError):
+        if stream is sys.stderr:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+
+
 def main(argv=None, *, stdout=None, stderr=None):
+    """``_main`` with a last guard: an unforeseen error is exit 3 and one fixed word, never a traceback that could quote the input."""
+    try:
+        return _main(argv, stdout=stdout, stderr=stderr)
+    except KeyboardInterrupt:
+        _say("AUDIT_REFUSED INTERRUPTED", stderr or sys.stderr)
+        return EXIT_UNREADABLE
+    except Exception:  # noqa: BLE001
+        _say("AUDIT_REFUSED UNEXPECTED_ERROR", stderr or sys.stderr)
+        return EXIT_UNREADABLE
+
+
+def _main(argv, *, stdout, stderr):
     stdout, stderr = stdout or sys.stdout, stderr or sys.stderr
     try:
         args = _parser().parse_args(argv)
         if args.version:
-            stdout.write(f"access-path-audit {__version__}\n")
+            try:
+                stdout.write(f"access-path-audit {__version__}\n")
+                stdout.flush()
+            except (OSError, ValueError):
+                _say("AUDIT_REFUSED OUTPUT_UNWRITABLE", stderr)
+                if stdout is sys.stdout:
+                    os.dup2(os.open(os.devnull, os.O_WRONLY), stdout.fileno())
+                return EXIT_UNREADABLE
             return EXIT_OK
-        today = datetime.date.fromisoformat(args.today) if args.today else datetime.date.today()
+        today = datetime.date.fromisoformat(args.today) if args.today is not None else datetime.date.today()
+        if args.top < 0:
+            _say("USAGE_INVALID_TOP", stderr)
+            return EXIT_USAGE
     except SystemExit as error:
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            return EXIT_UNREADABLE
         return EXIT_OK if error.code in (0, None) else EXIT_USAGE
     except ValueError:
-        print("USAGE_INVALID_DATE", file=stderr)
-        return EXIT_USAGE
-    if args.top < 1:
-        print("USAGE_INVALID_TOP: --top must be at least 1", file=stderr)
+        _say("USAGE_INVALID_DATE", stderr)
         return EXIT_USAGE
     if not args.mcp and not args.declarations:
-        print("USAGE_NO_INPUT: give --mcp and/or --declarations", file=stderr)
+        _say("USAGE_NO_INPUT: give --mcp and/or --declarations", stderr)
         return EXIT_USAGE
     try:
         document = collect(args.mcp, args.declarations, _tiers(args.tiers), today)
@@ -127,10 +195,10 @@ def main(argv=None, *, stdout=None, stderr=None):
         else:
             text = census.render_json(document)
     except SourceUnreadable as error:
-        print(f"AUDIT_REFUSED {error}", file=stderr)
+        _say(f"AUDIT_REFUSED {error}", stderr)
         return EXIT_UNREADABLE
     except census.OutputRefused as error:
-        print(f"AUDIT_REFUSED {error}", file=stderr)
+        _say(f"AUDIT_REFUSED {error}", stderr)
         return EXIT_OUTPUT_REFUSED
     if args.output:
         target = Path(args.output)
@@ -142,16 +210,23 @@ def main(argv=None, *, stdout=None, stderr=None):
                 handle.write(text)
             os.replace(tmp_path, target)
             tmp_path = None
-        except OSError:
+        except (OSError, ValueError):
             if tmp_path is not None:
                 try:
                     tmp_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-            print("AUDIT_REFUSED OUTPUT_UNWRITABLE", file=stderr)
+            _say("AUDIT_REFUSED OUTPUT_UNWRITABLE", stderr)
             return EXIT_UNREADABLE
     else:
-        stdout.write(text)
+        try:
+            stdout.write(text)
+            stdout.flush()
+        except (OSError, ValueError):
+            _say("AUDIT_REFUSED OUTPUT_UNWRITABLE", stderr)
+            if stdout is sys.stdout:  # keep Python from trying again, and failing with its own exit code, when it closes
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stdout.fileno())
+            return EXIT_UNREADABLE
     threshold = FAIL_ON[args.fail_on]
     if threshold and any(mcp.SEVERITY_WEIGHT[f["severity"]] >= threshold for f in document["findings"]):
         return EXIT_FINDINGS
