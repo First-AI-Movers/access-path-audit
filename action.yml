@@ -1,0 +1,64 @@
+name: Access Path Audit
+description: Read-only audit of AI tooling configurations (MCP servers and credential declarations) for secret literals, unpinned launches, shell wrappers, and unencrypted transports. Names and structure only.
+author: Hernani Holding B.V.
+branding:
+  icon: lock
+  color: red
+inputs:
+  mcp-path:
+    description: Path to an MCP config JSON file or directory of *.json files.
+    required: false
+    default: ""
+  declarations-path:
+    description: Path to a credential declaration JSON file or directory.
+    required: false
+    default: ""
+  tiers-path:
+    description: Optional JSON mapping MCP server names to T0..T3 tiers.
+    required: false
+    default: ""
+  today:
+    description: Optional YYYY-MM-DD as-of date for reproducible age scoring.
+    required: false
+    default: ""
+  fail-on:
+    description: Lowest severity that fails the step (none, low, medium, high).
+    required: false
+    default: high
+  report-path:
+    description: Output path for the JSON audit report.
+    required: false
+    default: access-path-audit-report.json
+  sarif-path:
+    description: Optional output path for a SARIF 2.1.0 report.
+    required: false
+    default: ""
+outputs:
+  result:
+    description: PASS, FINDINGS, SECRET_SHAPE_REFUSED, or ERROR.
+    value: ${{ steps.audit.outputs.result }}
+  finding-count:
+    description: Total number of reported findings.
+    value: ${{ steps.audit.outputs.finding_count }}
+  high-count:
+    description: Number of high-severity findings.
+    value: ${{ steps.audit.outputs.high_count }}
+  report-path:
+    description: Path of the generated JSON report.
+    value: ${{ steps.audit.outputs.report_path }}
+runs:
+  using: composite
+  steps:
+    - id: audit
+      shell: sh
+      # Inputs travel strictly via environment variables, never interpolated into shell text.
+      env:
+        APA_MCP_PATH: ${{ inputs.mcp-path }}
+        APA_DECLARATIONS_PATH: ${{ inputs.declarations-path }}
+        APA_TIERS_PATH: ${{ inputs.tiers-path }}
+        APA_TODAY: ${{ inputs.today }}
+        APA_FAIL_ON: ${{ inputs.fail-on }}
+        APA_REPORT_PATH: ${{ inputs.report-path }}
+        APA_SARIF_PATH: ${{ inputs.sarif-path }}
+        APA_ACTION_DIR: ${{ github.action_path }}
+      run: sh "$APA_ACTION_DIR/bin/access-path-audit-ci"

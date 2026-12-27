@@ -1,0 +1,69 @@
+#!/bin/sh
+# Shared CI entrypoint for access-path-audit (GitHub Marketplace Action + GitLab CI/CD Component).
+# Exit codes: 0 pass, 1 findings >= fail-on, 2 usage, 3 unreadable, 4 SECRET_SHAPE_IN_OUTPUT (fail closed).
+set -eu
+
+here=$(cd -- "$(dirname -- "$0")/.." && pwd)
+pypath="${APA_SRC_DIR:-$here/src}"
+if [ -z "${APA_MCP_PATH:-}" ] && [ -z "${APA_DECLARATIONS_PATH:-}" ]; then
+  printf 'error: set APA_MCP_PATH and/or APA_DECLARATIONS_PATH\n' >&2
+  exit 2
+fi
+
+report="${APA_REPORT_PATH:-access-path-audit-report.json}"
+set -- --fail-on "${APA_FAIL_ON:-high}"
+if [ -n "${APA_MCP_PATH:-}" ]; then set -- "$@" --mcp "$APA_MCP_PATH"; fi
+if [ -n "${APA_DECLARATIONS_PATH:-}" ]; then set -- "$@" --declarations "$APA_DECLARATIONS_PATH"; fi
+if [ -n "${APA_TIERS_PATH:-}" ]; then set -- "$@" --tiers "$APA_TIERS_PATH"; fi
+if [ -n "${APA_TODAY:-}" ]; then set -- "$@" --today "$APA_TODAY"; fi
+
+code=0
+PYTHONPATH="$pypath" python3 -m access_path_audit "$@" --format json --output "$report" || code=$?
+
+if [ "$code" -ne 4 ] && [ -f "$report" ]; then
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    PYTHONPATH="$pypath" python3 -m access_path_audit "$@" --format markdown --fail-on none >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+  fi
+  if [ -n "${APA_SARIF_PATH:-}" ]; then
+    python3 - "$report" "$APA_SARIF_PATH" <<'PYEOF'
+import json, sys
+from pathlib import Path
+rep = json.load(open(sys.argv[1], encoding="utf-8"))
+sev_map = {"high": "error", "medium": "warning", "low": "note"}
+rules, results = {}, []
+for f in rep.get("findings") or []:
+    cid = str(f.get("class") or "ACCESS-PATH-FINDING")
+    lvl = sev_map.get(str(f.get("severity") or "medium").lower(), "warning")
+    rules.setdefault(cid, {"id": cid, "name": cid, "shortDescription": {"text": f"Access-path finding: {cid}"}, "defaultConfiguration": {"level": lvl}})
+    uri = str(f.get("source") or ".mcp.json").replace("\\", "/")
+    if not uri or uri.startswith("/") or ".." in uri.split("/"):
+        uri = ".mcp.json"
+    results.append({"ruleId": cid, "level": lvl, "message": {"text": f"{cid} on {f.get('id', '-')} at {f.get('location', '-')}"}, "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}]})
+sarif = {"version": "2.1.0", "runs": [{"tool": {"driver": {"name": "access-path-audit", "version": "0.1.0", "rules": [rules[k] for k in sorted(rules)]}}, "results": results}]}
+out = Path(sys.argv[2])
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_text(json.dumps(sarif, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PYEOF
+  fi
+fi
+
+out_file="${APA_OUTPUT_FILE:-${GITHUB_OUTPUT:-}}"
+if [ -n "$out_file" ]; then
+  if [ "$code" -eq 4 ]; then
+    printf 'result=SECRET_SHAPE_REFUSED\nfinding_count=0\nhigh_count=0\nreport_path=%s\n' "$report" >> "$out_file"
+  elif [ -f "$report" ]; then
+    python3 - "$report" "$out_file" <<'PYEOF'
+import json, sys
+c = json.load(open(sys.argv[1], encoding="utf-8")).get("counts") or {}
+total = int(c.get("findings", 0))
+high = int((c.get("findings_by_severity") or {}).get("high", 0))
+result = "FINDINGS" if total > 0 else "PASS"
+with open(sys.argv[2], "a", encoding="utf-8") as out:
+    out.write(f"result={result}\nfinding_count={total}\nhigh_count={high}\nreport_path={sys.argv[1]}\n")
+PYEOF
+  else
+    printf 'result=ERROR\nfinding_count=0\nhigh_count=0\nreport_path=%s\n' "$report" >> "$out_file"
+  fi
+fi
+
+exit "$code"

@@ -1,0 +1,55 @@
+spec:
+  inputs:
+    mcp_path:
+      default: ""
+      description: Path to an MCP config JSON file or directory of *.json files.
+    declarations_path:
+      default: ""
+      description: Path to a credential declaration JSON file or directory.
+    tiers_path:
+      default: ""
+      description: Optional JSON mapping MCP server names to T0..T3 tiers.
+    today:
+      default: ""
+      description: Optional YYYY-MM-DD as-of date for reproducible age scoring.
+    fail_on:
+      default: high
+      options: [none, low, medium, high]
+      description: Lowest severity that fails the job.
+    report_path:
+      default: access-path-audit-report.json
+      description: Output path for the JSON audit report artifact.
+    sarif_path:
+      default: ""
+      description: Optional SARIF 2.1.0 report output path.
+    tool_git_url:
+      type: string
+      description: Git URL of the access-path-audit repository.
+    tool_version:
+      type: string
+      description: Exact release tag to check out (never a mutable branch).
+    stage:
+      default: test
+    image:
+      default: "python:3.12-slim"
+---
+access-path-audit:
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  variables:
+    APA_MCP_PATH: $[[ inputs.mcp_path ]]
+    APA_DECLARATIONS_PATH: $[[ inputs.declarations_path ]]
+    APA_TIERS_PATH: $[[ inputs.tiers_path ]]
+    APA_TODAY: $[[ inputs.today ]]
+    APA_FAIL_ON: $[[ inputs.fail_on ]]
+    APA_REPORT_PATH: $[[ inputs.report_path ]]
+    APA_SARIF_PATH: $[[ inputs.sarif_path ]]
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq git >/dev/null 2>&1 || true
+    - git clone --quiet --depth 1 --branch "$[[ inputs.tool_version ]]" "$[[ inputs.tool_git_url ]]" "$CI_PROJECT_DIR/.apa-tool"
+  script:
+    - sh "$CI_PROJECT_DIR/.apa-tool/bin/access-path-audit-ci"
+  artifacts:
+    when: always
+    paths:
+      - $[[ inputs.report_path ]]
