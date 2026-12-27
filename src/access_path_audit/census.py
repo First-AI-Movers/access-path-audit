@@ -34,10 +34,17 @@ def _count(items, key):
     return dict(sorted(out.items()))
 
 
-def build(rows_with_findings, files, today):
-    """``rows_with_findings``: iterable of (row, findings). ``files``: dict of read/skipped file counts."""
+def build(rows_with_findings, files, today, values=()):
+    """``rows_with_findings``: iterable of (row, findings). ``files``: dict of read/skipped file counts.
+    ``values``: the credential values found anywhere in the input; a name that holds one is withheld."""
     rows, findings = [], []
+    values = secrets.spellings(values)
     for row, row_findings in rows_with_findings:
+        row["id"] = secrets.printable(row["id"], values)
+        row["source"] = secrets.printable(row["source"], values)
+        for finding in row_findings:
+            if finding["location"] in ("env", "headers") and "key" in finding:
+                finding["key"] = secrets.printable(finding["key"], values)
         row["finding_score"] = sum(mcp.SEVERITY_WEIGHT[f["severity"]] for f in row_findings)
         row["finding_classes"] = sorted({f["class"] for f in row_findings})
         rows.append(row)
@@ -50,7 +57,7 @@ def build(rows_with_findings, files, today):
     surfaces = [r for r in ordered if r["transport"] is not None]
     document = {
         "schema": SCHEMA,
-        "as_of": today.isoformat(),
+        "as_of": secrets.WITHHELD if any(today.isoformat() in value or (len(value) >= 6 and value in today.isoformat()) for value in values) else today.isoformat(),
         "counts": {
             "access_paths": len(ordered),
             "by_class": _count(ordered, "class"),
@@ -112,7 +119,7 @@ def render_markdown(document, top=10):
         f"- findings: {counts['findings']} ({sev})",
         f"- last-used read: {counts['last_used_read']}; `LAST_USED_UNREAD`: {counts['last_used_unread']}",
         "",
-        f"Top {top} by privilege x age (basis shown; `ROTATION_AGE_PROXY` is not idleness):",
+        "Highest by privilege x age (basis shown; `ROTATION_AGE_PROXY` is not idleness):",
         "",
         "| # | class | id | source | tier | privilege | age days | basis | findings |",
         "|---|---|---|---|---|---|---|---|---|",
