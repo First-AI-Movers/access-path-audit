@@ -6,7 +6,7 @@ Access-path audit as of 2026-12-24 (access-path-audit/v1); names, counts and fin
 - findings: 7 (high 1, medium 5, low 1)
 - last-used read: 0; `LAST_USED_UNREAD`: 7
 
-Top 10 by privilege x age (basis shown; `ROTATION_AGE_PROXY` is not idleness):
+Highest by privilege x age (basis shown; `ROTATION_AGE_PROXY` is not idleness):
 
 | # | class | id | source | tier | privilege | age days | basis | findings |
 |---|---|---|---|---|---|---|---|---|
@@ -27,7 +27,7 @@ Findings (class and key name only; a value is never read into this report):
 | medium | PRIVILEGED_LAST_USED_UNREAD | `cloud-admin-token` | declaration | - | admin |
 | medium | SECRET_NAMED_LITERAL | `reports` | env | `REPORTS_API_KEY` | - |
 | medium | SHELL_WRAPPED | `reports` | command | `bash` | shell-c |
-| medium | UNPINNED_LAUNCH | `web-browser` | command | `example-browser-mcp` | latest-tag |
-| low | UNPINNED_LAUNCH | `files` | command | `example/files-mcp` | tag-not-digest |
+| medium | UNPINNED_LAUNCH | `web-browser` | command | `npx` | latest-tag |
+| low | UNPINNED_LAUNCH | `files` | command | `docker` | tag-not-digest |
 
 Unread sources: last-used time; provider-side permissions of each credential; live per-host MCP configuration beyond the files given

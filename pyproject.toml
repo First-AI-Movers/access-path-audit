@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "access-path-audit"
-version = "0.1.0"
+version = "0.1.1"
 description = "Read-only audit of MCP server configs and credential declarations: names and structure only, never a secret value."
 readme = "README.md"
 requires-python = ">=3.10"
