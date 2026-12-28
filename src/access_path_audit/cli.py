@@ -8,12 +8,13 @@ import os
 import re
 import stat
 import sys
+import tempfile
 from pathlib import Path
 
-from . import census, credentials, mcp
+from . import __version__, census, credentials, mcp, secrets
 
 MAX_BYTES = 2 * 1024 * 1024
-EXIT_OK, EXIT_FINDINGS, EXIT_USAGE, EXIT_UNREADABLE, EXIT_OUTPUT_REFUSED = 0, 1, 2, 3, 4
+EXIT_OK, EXIT_FINDINGS, EXIT_USAGE, EXIT_UNREADABLE, EXIT_OUTPUT_REFUSED, EXIT_INCOMPLETE = 0, 1, 2, 3, 4, 5
 FAIL_ON = {"none": None, "low": 1, "medium": 2, "high": 3}
 
 
@@ -46,13 +47,16 @@ def _load(path):
         raise SourceUnreadable("SOURCE_UNREADABLE") from None
 
 
-def _expand(paths):
+def _expand(paths, ignored):
+    """The files behind ``paths``. ``ignored`` gets one item for each folder entry that is not opened."""
     files = []
     for raw in paths:
         try:
             path = Path(raw)
             if stat.S_ISDIR(path.stat().st_mode):
-                found = sorted(path / name for name in os.listdir(path) if name.endswith(".json"))
+                names = os.listdir(path)
+                found = sorted(path / name for name in names if name.endswith(".json"))
+                ignored += [None] * (len(names) - len(found))
                 if not found:
                     raise SourceUnreadable("FOLDER_HAS_NO_JSON_FILE")
                 files += found
@@ -65,11 +69,16 @@ def _expand(paths):
     return files
 
 
-def _labels(files):
-    seen: dict = {}
+def _labels(files, seen):
+    """``seen`` is shared by both inputs, so that no two files of a report have the same label, also as it is shown. A file name
+    that ends like a label of a block gets a number, so that the two stay apart."""
     for path in files:
-        seen[path.name] = seen.get(path.name, 0) + 1
-        yield path, path.name if seen[path.name] == 1 else f"{path.name}#{seen[path.name]}"
+        label, number = path.name, 1
+        while secrets.cleaned(label) in seen or census.BLOCK_SUFFIX.search(label):
+            number += 1
+            label = f"{path.name}#{number}"
+        seen.add(secrets.cleaned(label))
+        yield path, label
 
 
 def _tiers(path):
@@ -81,29 +90,58 @@ def _tiers(path):
     return {str(k): v for k, v in document.items()}
 
 
-def collect(mcp_paths, declaration_paths, tiers, today):
-    rows, values, read, skipped = [], set(), 0, 0
-    for number, (path, label) in enumerate(_labels(_expand(mcp_paths)), 1):
+def _relative(path):
+    """``path`` as typed when it stays below the current folder, else None, so that no host path is reported."""
+    return None if path.anchor or ".." in path.parts else path.as_posix()  # on Windows ``\\x`` has a root but is not "absolute"
+
+
+def collect(mcp_paths, declaration_paths, tiers, today, uris=None):
+    """The report document. ``uris``, when given, is filled with the relative path or the name behind each source label."""
+    rows, values, read, skipped, places = [], set(), 0, 0, {}
+    seen: set = set()
+    unread, not_audited, ignored, others = [], [], [], []
+    for number, (path, label) in enumerate(_labels(_expand(mcp_paths, ignored), seen), 1):
         document = _load(path)
+        places[label] = path
         try:
-            servers = mcp.extract_servers(document)
+            servers, blocks, sections, held = mcp.read_document(document)
         except mcp.ServersUnreadable:
             raise SourceUnreadable(f"SERVER_BLOCK_IS_NOT_AN_OBJECT:mcp-file-{number}") from None
+        others += [{"source": label, "section": name, "count": count} for name, count in sections.items()]
+        values |= held
+        for position, block in enumerate(blocks, 1):
+            unread.append({"source": label, "position": f"block[{position}]"})
+            for part in block if isinstance(block, list) else [block]:
+                if isinstance(part, dict):  # only for its credentials: none of them may show up as a name
+                    values |= mcp.inspect_server(label, "", mcp.as_entry(part))[2]
         if not servers:
             skipped += 1
+            not_audited.append(label)
             continue
         read += 1
         for suffix, name, entry in servers:
             row, findings, found = mcp.inspect_server(label + suffix, name, entry, tiers.get(name))
             rows.append((row, findings))
             values |= found
-    for path, label in _labels(_expand(declaration_paths)):
+    for path, label in _labels(_expand(declaration_paths, ignored), seen):
+        places[label] = path
         read += 1
         try:
             rows.append(credentials.declaration_row(label, _load(path), today))
         except credentials.DeclarationRefused as error:
             raise SourceUnreadable(str(error)) from None
-    return census.build(rows, {"read": read, "skipped": skipped}, today, values)
+    if not rows and not unread:  # no server and no declaration: a report would look like an all-clear
+        raise SourceUnreadable("NOTHING_TO_AUDIT" + (f" ({census.not_servers(others)})" if others else ""))
+    if uris is not None:
+        known = secrets.spellings(values)
+        for label, path in places.items():
+            typed = _relative(path)
+            uris[label] = typed if typed and secrets.printable(typed, known) == typed else secrets.printable(path.name, known)
+            shown = secrets.printable(label, known)  # the label of a row, when a character of the name was replaced
+            if shown != secrets.WITHHELD:
+                uris.setdefault(shown, uris[label])
+    files = {"read": read, "skipped": skipped, "not_audited": not_audited, "ignored": len(ignored)}
+    return census.build(rows, files, today, values, unread, others)
 
 
 class _Parser(argparse.ArgumentParser):
@@ -117,18 +155,19 @@ class _Parser(argparse.ArgumentParser):
 def _parser():
     parser = _Parser(
         prog="access-path-audit",
-        description="Read-only audit of MCP server configs and credential declarations. Names and structure only.")
+        description="Read-only audit of MCP server configs and credential declarations. The report holds names and structure only.")
     parser.add_argument("--mcp", action="append", default=[], metavar="PATH",
                         help="an MCP config JSON file, or a directory of them (repeatable)")
     parser.add_argument("--declarations", action="append", default=[], metavar="PATH",
                         help="a credential declaration JSON file, or a directory of them (repeatable)")
     parser.add_argument("--tiers", metavar="FILE", help='JSON {"server-name": "T0".."T3"}; unlisted servers are UNRATED')
-    parser.add_argument("--format", choices=("json", "markdown"), default="json")
+    parser.add_argument("--format", choices=("json", "markdown", "sarif"), default="json")
     parser.add_argument("--today", metavar="YYYY-MM-DD", help="the as-of date (default: the system date)")
     parser.add_argument("--top", type=int, default=10, help="rows in the markdown ranking (default 10)")
     parser.add_argument("--fail-on", choices=tuple(FAIL_ON), default="none",
                         help="exit 1 when a finding is at or above this severity (default: never)")
     parser.add_argument("--output", metavar="FILE", help="write the report here instead of stdout")
+    parser.add_argument("--version", action="store_true", help="print the tool version and exit")
     return parser
 
 
@@ -157,6 +196,16 @@ def _main(argv, *, stdout, stderr):
     stdout, stderr = stdout or sys.stdout, stderr or sys.stderr
     try:
         args = _parser().parse_args(argv)
+        if args.version:
+            try:
+                stdout.write(f"access-path-audit {__version__}\n")
+                stdout.flush()
+            except (OSError, ValueError):
+                _say("AUDIT_REFUSED OUTPUT_UNWRITABLE", stderr)
+                if stdout is sys.stdout:
+                    os.dup2(os.open(os.devnull, os.O_WRONLY), stdout.fileno())
+                return EXIT_UNREADABLE
+            return EXIT_OK
         today = datetime.date.fromisoformat(args.today) if args.today is not None else datetime.date.today()
         if args.top < 0:
             _say("USAGE_INVALID_TOP", stderr)
@@ -175,8 +224,14 @@ def _main(argv, *, stdout, stderr):
         _say("USAGE_NO_INPUT: give --mcp and/or --declarations", stderr)
         return EXIT_USAGE
     try:
-        document = collect(args.mcp, args.declarations, _tiers(args.tiers), today)
-        text = census.render_markdown(document, args.top) if args.format == "markdown" else census.render_json(document)
+        uris: dict = {}
+        document = collect(args.mcp, args.declarations, _tiers(args.tiers), today, uris)
+        if args.format == "markdown":
+            text = census.render_markdown(document, args.top)
+        elif args.format == "sarif":
+            text = census.render_sarif(document, uris)
+        else:
+            text = census.render_json(document)
     except SourceUnreadable as error:
         _say(f"AUDIT_REFUSED {error}", stderr)
         return EXIT_UNREADABLE
@@ -184,9 +239,34 @@ def _main(argv, *, stdout, stderr):
         _say(f"AUDIT_REFUSED {error}", stderr)
         return EXIT_OUTPUT_REFUSED
     if args.output:
+        target = Path(args.output)
+        tmp_path: Path | None = None
         try:
-            Path(args.output).write_text(text, encoding="utf-8")
+            try:
+                st = target.lstat()
+            except FileNotFoundError:
+                cur = os.umask(0o022)
+                os.umask(cur)
+                mode = 0o644 & ~cur
+            else:
+                if stat.S_ISLNK(st.st_mode):
+                    raise OSError("refusing to write through a symlink")
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError("refusing to overwrite a non-regular file")
+                mode = stat.S_IMODE(st.st_mode)
+            fd, tmp_name = tempfile.mkstemp(prefix=".access-path-audit-", dir=str(target.parent))
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.chmod(tmp_path, mode)
+            os.replace(tmp_path, target)
+            tmp_path = None
         except (OSError, ValueError):
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             _say("AUDIT_REFUSED OUTPUT_UNWRITABLE", stderr)
             return EXIT_UNREADABLE
     else:
@@ -198,6 +278,9 @@ def _main(argv, *, stdout, stderr):
             if stdout is sys.stdout:  # keep Python from trying again, and failing with its own exit code, when it closes
                 os.dup2(os.open(os.devnull, os.O_WRONLY), stdout.fileno())
             return EXIT_UNREADABLE
+    if document["unread_blocks"]:  # before --fail-on: what was not read can hold anything
+        _say(f"AUDIT_INCOMPLETE NOT_READ blocks={len(document['unread_blocks'])}", stderr)
+        return EXIT_INCOMPLETE
     threshold = FAIL_ON[args.fail_on]
     if threshold and any(mcp.SEVERITY_WEIGHT[f["severity"]] >= threshold for f in document["findings"]):
         return EXIT_FINDINGS
