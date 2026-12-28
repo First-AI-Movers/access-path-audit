@@ -1,0 +1,86 @@
+#!/bin/sh
+# Shared CI entrypoint for access-path-audit (GitHub Action + GitLab CI/CD component).
+# The result is the NAME in the report (CLEAN, FINDINGS, INCOMPLETE), never a guess from an exit code. The step ends with the tool's own
+# code: 0, 1 findings >= fail-on, 2 usage, 3 unreadable, 4 SECRET_SHAPE_IN_OUTPUT (no report), 5 incomplete (with a report).
+# An older report at a report path is removed first. All reports are made in a private directory, must name the same result, and only then
+# go to their places: a run that ends with an error leaves no report behind.
+set -eu
+
+here=$(cd -- "$(dirname -- "$0")/.." && pwd)
+src="$here/src" # not a setting: an earlier step of the job could point it elsewhere, and the output file as well
+
+# The working directory is the repository under test, and it may hold a stranger's pull request. "python3 -m" would
+# import from it first, so a file named json.py or a folder named access_path_audit could take over the check.
+# Isolated mode (-I) leaves the working directory and PYTHON* variables out; only the tool's own source is added. -B writes no .pyc files.
+tool() {
+  python3 -I -B -c 'import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); runpy.run_module("access_path_audit", run_name="__main__", alter_sys=True)' "$src" "$@"
+}
+reports() { python3 -I -B "$here/bin/ci_reports.py" "$@"; }
+report="${APA_REPORT_PATH:-access-path-audit-report.json}"
+out_file="${GITHUB_OUTPUT:-}"
+
+emit() { # result finding_count high_count report_path
+  if [ -n "$out_file" ]; then
+    printf 'result=%s\nfinding_count=%s\nhigh_count=%s\nreport_path=%s\n' "$1" "$2" "$3" "$4" >> "$out_file"
+  fi
+}
+stop() { # exit_code result [message]
+  if [ -n "${3:-}" ]; then printf 'error: %s\n' "$3" >&2; fi
+  emit "$2" "" "" ""
+  exit "$1"
+}
+clear_paths() { reports prepare "$report" "${APA_SARIF_PATH:-}" "${APA_MCP_PATH:-}" "${APA_DECLARATIONS_PATH:-}" "${APA_TIERS_PATH:-}"; }
+
+code=0
+clear_paths || code=$?
+if [ "$code" -ne 0 ]; then stop "$code" ERROR; fi
+if [ -z "${APA_MCP_PATH:-}" ] && [ -z "${APA_DECLARATIONS_PATH:-}" ]; then stop 2 ERROR "set mcp-path and/or declarations-path"; fi
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && ! (: >> "$GITHUB_STEP_SUMMARY") 2> /dev/null; then stop 3 ERROR "cannot write the job summary"; fi
+
+set -- --fail-on "${APA_FAIL_ON:-high}"
+if [ -n "${APA_MCP_PATH:-}" ]; then set -- "$@" --mcp "$APA_MCP_PATH"; fi
+if [ -n "${APA_DECLARATIONS_PATH:-}" ]; then set -- "$@" --declarations "$APA_DECLARATIONS_PATH"; fi
+if [ -n "${APA_TIERS_PATH:-}" ]; then set -- "$@" --tiers "$APA_TIERS_PATH"; fi
+today="${APA_TODAY:-}"
+if [ -z "$today" ]; then today=$(date +%Y-%m-%d) || stop 3 ERROR "cannot read the date"; fi
+set -- "$@" --today "$today" # one date for every run of this step, also across midnight
+
+work=$(mktemp -d) || stop 3 ERROR "cannot make a temporary folder"
+trap 'rm -rf -- "$work"' EXIT
+
+tool "$@" --format json --output "$work/report.json" || code=$?
+if [ ! -f "$work/report.json" ]; then # a run without a report never ends with 0, and 1 means findings, not an error
+  if [ "$code" -eq 4 ]; then stop 4 SECRET_SHAPE_REFUSED; fi
+  if [ "$code" -le 1 ]; then code=3; fi
+  stop "$code" ERROR
+fi
+
+again() { # the same audit in another format; it must end like the first one, or the input changed in between
+  second=0
+  tool "$@" || second=$?
+  if [ "$second" -ne "$code" ]; then stop 3 ERROR "a second run of the same audit ended with another exit code"; fi
+}
+sarif="" text=""
+if [ -n "${APA_SARIF_PATH:-}" ]; then
+  sarif="$work/report.sarif"
+  again "$@" --format sarif --output "$sarif"
+fi
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  text="$work/summary.md"
+  again "$@" --format markdown --output "$text"
+fi
+
+fields=$(reports compare CLEAN=0,FINDINGS=0:1,INCOMPLETE=5 "$code" 'counts.findings,counts.findings_by_severity.high?' "$work/report.json" "$sarif" "$text") || stop 3 ERROR
+reports place "$work/report.json" "$report" "$sarif" "${APA_SARIF_PATH:-}" || stop 3 ERROR
+if [ -n "$text" ] && ! cat "$text" >> "$GITHUB_STEP_SUMMARY"; then
+  clear_paths || true
+  stop 3 ERROR "cannot write the job summary"
+fi
+
+# shellcheck disable=SC2086 # one name and two whole numbers, split on purpose
+set -- $fields
+emit "$1" "$2" "$3" "$report"
+if [ "$1" = INCOMPLETE ] && [ -n "${GITHUB_ACTIONS:-}" ]; then
+  printf '::warning title=access-path-audit::INCOMPLETE: a part of the input was not read; the report names it\n'
+fi
+exit "$code"

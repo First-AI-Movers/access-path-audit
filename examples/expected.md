@@ -1,5 +1,6 @@
 Access-path audit as of 2026-12-24 (access-path-audit/v1); names, counts and finding classes only.
 
+- result: FINDINGS
 - access paths: 7; by class: api_token 1, browser_connector 1, deploy_key 1, mcp_server 4
 - credentials by tier: admin 1, write 1
 - MCP and browser surfaces by tier: T1 2, T2 2, T3 1
@@ -10,15 +11,15 @@ Highest by privilege x age (basis shown; `ROTATION_AGE_PROXY` is not idleness):
 
 | # | class | id | source | tier | privilege | age days | basis | findings |
 |---|---|---|---|---|---|---|---|---|
-| 1 | api_token | `cloud-admin-token` | cloud-admin-token.json | admin | 4 | 769 | ROTATION_AGE_PROXY | 1 |
-| 2 | deploy_key | `ci-deploy-key` | ci-deploy-key.json | write | 2 | 571 | ROTATION_AGE_PROXY | 0 |
-| 3 | browser_connector | `web-browser` | mcp.json | T3 | 4 | - | NO_AGE_EVIDENCE | 1 |
-| 4 | mcp_server | `files` | mcp.json | T2 | 2 | - | NO_AGE_EVIDENCE | 2 |
-| 5 | mcp_server | `ticket-bridge` | mcp.json | T2 | 2 | - | NO_AGE_EVIDENCE | 1 |
-| 6 | mcp_server | `reports` | mcp.json | T1 | 1 | - | NO_AGE_EVIDENCE | 2 |
-| 7 | mcp_server | `docs-search` | mcp.json | T1 | 1 | - | NO_AGE_EVIDENCE | 0 |
+| 1 | api_token | `cloud-admin-token` | `cloud-admin-token.json` | admin | 4 | 769 | ROTATION_AGE_PROXY | 1 |
+| 2 | deploy_key | `ci-deploy-key` | `ci-deploy-key.json` | write | 2 | 571 | ROTATION_AGE_PROXY | 0 |
+| 3 | browser_connector | `web-browser` | `mcp.json` | T3 | 4 | - | NO_AGE_EVIDENCE | 1 |
+| 4 | mcp_server | `files` | `mcp.json` | T2 | 2 | - | NO_AGE_EVIDENCE | 2 |
+| 5 | mcp_server | `ticket-bridge` | `mcp.json` | T2 | 2 | - | NO_AGE_EVIDENCE | 1 |
+| 6 | mcp_server | `reports` | `mcp.json` | T1 | 1 | - | NO_AGE_EVIDENCE | 2 |
+| 7 | mcp_server | `docs-search` | `mcp.json` | T1 | 1 | - | NO_AGE_EVIDENCE | 0 |
 
-Findings (class and key name only; a value is never read into this report):
+Findings (class and key name only; a value is never printed in this report):
 
 | severity | class | id | where | key | detail |
 |---|---|---|---|---|---|

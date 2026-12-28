@@ -28,3 +28,35 @@ jobs:
         run: ruff check --select E9,F .
       - name: Test
         run: python -m pytest -q
+
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: findings
+        uses: ./
+        with:
+          mcp-path: examples/mcp.json
+          fail-on: none
+          report-path: out/report.json
+          sarif-path: out/report.sarif
+      # The same report path again, now with an input that does not exist: the older report must not become the result.
+      - id: refused
+        continue-on-error: true
+        uses: ./
+        with:
+          mcp-path: missing.json
+          report-path: out/report.json
+      - name: Check the outputs of both runs
+        env:
+          FINDINGS: ${{ steps.findings.outputs.result }}
+          REFUSED: ${{ steps.refused.outputs.result }}
+          REFUSED_STEP: ${{ steps.refused.outcome }}
+        run: |
+          test "$FINDINGS" = FINDINGS
+          test "$REFUSED" = ERROR
+          test "$REFUSED_STEP" = failure
+          test ! -e out/report.json # the older report is gone
+          python3 -c 'import json; assert json.load(open("out/report.sarif"))["runs"][0]["results"]'
