@@ -1,7 +1,8 @@
 # Disclosure review (before this repository goes public)
 
 Reviewed 2026-12-24 on the staged tree, version 0.1.0, and
-repeated on 2026-12-28 on the final tree of version 1.0.0; the table shows the results of that last review. The review looks for anything that must not become public: host
+repeated on 2026-12-28 on the final tree of version 1.0.0 and on 2026-12-30 on that of version 1.0.1; the table
+shows the results of that last review. The review looks for anything that must not become public: host
 names and addresses, filesystem paths, references to private trackers, credentials, e-mail addresses and internal
 names. A hit is either fixed or explained below.
 
@@ -16,11 +17,11 @@ G="grep -rInE --exclude-dir=__pycache__ --exclude-dir=.pytest_cache --exclude=DI
 |---|---|---|---|
 | 1 | Absolute and home paths | `$G '(/home/\|/Users/\|/root/\|~/\|C:\\\\Users)' .` | 0 hits |
 | 2 | Tracker references | `$G -E '(#[0-9]{2,}\|issues?/[0-9]+\|pull/[0-9]+\|\b(Issue\|PR\|Programme\|Mission)\s+[0-9]{3,})' .` | 0 hits |
-| 3 | Internal names (organisation, fleet and host names, secret-manager project names) | `$G -i -E '(<the publisher's internal-name list>)' .` | Run on 2026-12-28 with the 49 names of the publisher's version-controlled registries: 0 hits. The copyright line in `NOTICE` and the author line in `pyproject.toml` name the holder and the brand on purpose |
+| 3 | Internal names (organisation, fleet and host names, secret-manager project names) | `$G -i -E '(<the publisher's internal-name list>)' .` | Run on 2026-12-30 with the 52 names of the publisher's version-controlled registries: 0 hits. The copyright line in `NOTICE` and the author line in `pyproject.toml` name the holder and the brand on purpose |
 | 4 | Credential shapes | `$G -E '(AKIA[0-9A-Z]{16}\|gh[pousr]_[A-Za-z0-9]{30,}\|github_pat_\|xox[abprs]-\|sk-[A-Za-z0-9_-]{20,}\|eyJ[A-Za-z0-9_-]{10,}\.\|BEGIN [A-Z ]*PRIVATE KEY)' .` | 1 hit, kept: the detection regex itself in `src/access_path_audit/secrets.py` (a pattern, not a value) |
 | 5 | E-mail addresses | `$G -E '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' .` | 14 lines, all in the tests and kept: 9 in `tests/test_audit.py`, 4 in `tests/test_readings.py`, 1 in `tests/reported-by-0.1.1.json`. They are invented logins, all on the reserved test names `example.test` and `example.com` |
 | 6 | Hostnames and addresses | `$G -E '([0-9]{1,3}\.){3}[0-9]{1,3}\|[A-Za-z0-9-]+\.(internal\|local\|lan\|ts\.net\|corp)\b' .` | 4 lines, kept. One in `src/access_path_audit/mcp.py` (`HOST_OF_THE_CONTAINER`): the three public names by which a container of Docker or Podman reaches its own host. Three in the tests (one in `tests/test_readings.py`, two in `tests/reported-by-0.1.1.json`): `0177.0.0.1`, another spelling of this machine |
-| 7 | Every URL in the tree | `$G -oE 'https?://[^ )"'"'"'>]+' . \| sort -u` | Reserved test names (`example.test`, `example.com`, `evil.example`), this machine (`localhost`, and `127.` as the start of a default), pieces of test addresses whose host or password is a placeholder, and one real address, kept: `https://json.schemastore.org/sarif-2.1.0.json`, the SARIF schema name in `src/access_path_audit/census.py` |
+| 7 | Every URL in the tree | `$G -oE 'https?://[^ )"'"'"'>]+' . \| sort -u` | Reserved test names (`example.test`, `example.com`, `evil.example`), this machine (`localhost`, and `127.` as the start of a default), pieces of test addresses whose host or password is a placeholder, and two real addresses, kept: `https://json.schemastore.org/sarif-2.1.0.json`, the SARIF schema name in `src/access_path_audit/census.py`, and `http://www.w3.org`, which the README names as an example of an address that is no finding (it stood there in 1.0.0 too; this table did not name it) |
 
 Also checked:
 

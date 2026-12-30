@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.1
+
+- Fixed: `--output` with the name of an input replaced that input with the report and ended with exit 0. The tool now refuses with exit 2
+  (`USAGE_OUTPUT_IS_INPUT`) and writes nothing when that file is one of the files it reads, also by another path, a link or another case.
+- **If you used 1.0.0:** whoever named an input file with `--output` has lost that file; the run ended with exit 0, so nothing told you.
+  Restore the file from a backup, and update to 1.0.1.
+- Any other file that you name with `--output` is still replaced without asking, also one in an input folder that the tool does not read.
+
 ## 1.0.0
 
 - Added a GitHub Action (`action.yml`) and a GitLab CI/CD component (`templates/access-path-audit.yml`). The check runs isolated from the

@@ -11,7 +11,8 @@ configurations carry a credential literal or a risky launch pattern.
 
 - No network calls and no provider API calls. Its own code reads no environment variable (Python itself reads a few, for language and
   terminal width).
-- No writes, except to the one file you name with `--output` (through a temporary file beside it, which stays only if the process is killed). **That file is replaced without asking. Never name your own settings file.**
+- No writes, except to the one file you name with `--output` (through a temporary file beside it, which stays only if the process is killed).
+  **That file is replaced without asking. Never name your own settings file.** The tool refuses (exit 2) when that file is one of the files it reads.
 - No secret value in the report. The tool does read each value, to see what shape it has, but it never prints, stores or transmits one.
   A value is classified by its shape or by the name of its key, and only the **key name and the
   finding class** are reported. A name that holds a stored credential, or looks random, is replaced by `NAME_WITHHELD`; this

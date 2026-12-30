@@ -214,7 +214,7 @@ def render_sarif(document, uris=None):
             "tool": {
                 "driver": {
                     "name": "access-path-audit",
-                    "version": "1.0.0",
+                    "version": "1.0.1",
                     "rules": rules,
                 }
             },

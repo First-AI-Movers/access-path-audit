@@ -95,8 +95,24 @@ def _relative(path):
     return None if path.anchor or ".." in path.parts else path.as_posix()  # on Windows ``\\x`` has a root but is not "absolute"
 
 
-def collect(mcp_paths, declaration_paths, tiers, today, uris=None):
-    """The report document. ``uris``, when given, is filled with the relative path or the name behind each source label."""
+def _is_one_of(target, files):
+    """Whether ``target`` leads to one of ``files``. The files on disk are compared and not the names: a link or another spelling is the same file."""
+    try:
+        own = target.stat()
+    except FileNotFoundError:
+        return False
+    for path in files:
+        try:
+            if os.path.samestat(own, path.stat()):
+                return True
+        except FileNotFoundError:  # gone since it was read
+            continue
+    return False
+
+
+def collect(mcp_paths, declaration_paths, tiers, today, uris=None, inputs=None):
+    """The report document. ``uris``, when given, is filled with the relative path or the name behind each source label, and ``inputs``
+    with every file that was read."""
     rows, values, read, skipped, places = [], set(), 0, 0, {}
     seen: set = set()
     unread, not_audited, ignored, others = [], [], [], []
@@ -130,6 +146,8 @@ def collect(mcp_paths, declaration_paths, tiers, today, uris=None):
             rows.append(credentials.declaration_row(label, _load(path), today))
         except credentials.DeclarationRefused as error:
             raise SourceUnreadable(str(error)) from None
+    if inputs is not None:
+        inputs += places.values()
     if not rows and not unread:  # no server and no declaration: a report would look like an all-clear
         raise SourceUnreadable("NOTHING_TO_AUDIT" + (f" ({census.not_servers(others)})" if others else ""))
     if uris is not None:
@@ -225,7 +243,8 @@ def _main(argv, *, stdout, stderr):
         return EXIT_USAGE
     try:
         uris: dict = {}
-        document = collect(args.mcp, args.declarations, _tiers(args.tiers), today, uris)
+        inputs = [] if args.tiers is None else [Path(args.tiers)]
+        document = collect(args.mcp, args.declarations, _tiers(args.tiers), today, uris, inputs)
         if args.format == "markdown":
             text = census.render_markdown(document, args.top)
         elif args.format == "sarif":
@@ -242,6 +261,9 @@ def _main(argv, *, stdout, stderr):
         target = Path(args.output)
         tmp_path: Path | None = None
         try:
+            if _is_one_of(target, inputs):
+                _say("USAGE_OUTPUT_IS_INPUT: the file named with --output is also an input; nothing was written", stderr)
+                return EXIT_USAGE
             try:
                 st = target.lstat()
             except FileNotFoundError:
