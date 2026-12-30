@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from access_path_audit import cli, mcp, secrets
+from growth import assert_in_step
 
 # Some made-up samples are written in two parts, so that a release scan does not take them for real ones.
 BIN = Path(__file__).resolve().parents[1] / "bin" / "ci_reports.py"
@@ -78,14 +79,14 @@ def test_the_borders_of_a_large_part(tmp_path, name, password, withheld):
     assert ids == (["NAME_WITHHELD"] if withheld else [name])
 
 
-def test_many_names_beside_many_passwords_take_seconds(tmp_path):
-    import time
+def test_many_names_beside_many_passwords_are_read_in_step(tmp_path):
+    def servers(count):
+        many = {f"server-{n:05d}-ab": {"command": "x", "env": {"API" "_KEY": f"winter-{n:05d}-ab-horse"}} for n in range(count)}
+        return {**many, "winter-00007-ab": {"command": "x"}}
 
-    servers = {f"server-{n:05d}-ab": {"command": "x", "env": {"API" "_KEY": f"winter-{n:05d}-ab-horse"}} for n in range(12000)}
-    servers["winter-00007-ab"] = {"command": "x"}
-    start = time.process_time()
-    text = audit(tmp_path, servers)
-    assert time.process_time() - start < 20 and "winter-00007" not in text and "server-00007-ab" in text
+    text = audit(tmp_path, servers(6000))
+    assert "winter-00007" not in text and "server-00007-ab" in text
+    assert_in_step(lambda given: audit(tmp_path, given), servers, 6000)
 
 
 @pytest.mark.parametrize("place", ["env", "args", "url"])
