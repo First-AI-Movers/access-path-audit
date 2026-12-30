@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.2
+
+- Only the tests change; the audit reads and reports exactly as 1.0.1 does.
+- Fixed: on a small computer some tests of 1.0.1 failed although every result was right, because they compared the reading time with a fixed
+  number of seconds. They now read the same hard input half as long and whole, on the same computer: twice the input may take up to three
+  times as long. In step is about twice; a reading that searches everything again for each part takes four times, and fails on any computer.
+
 ## 1.0.1
 
 - Fixed: `--output` with the name of an input replaced that input with the report and ended with exit 0. The tool now refuses with exit 2

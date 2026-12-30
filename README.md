@@ -304,6 +304,11 @@ python -m pytest
 CI (`.github/workflows/ci.yml`) runs both on Python 3.10 to 3.13. Each action in that workflow is pinned to a
 full commit SHA, with its major tag kept as a comment.
 
+The tests have no limit in seconds: they compare the reading time of a hard input with that of one half as long, on the same computer.
+Tried on 30 December 2026 on small ARM boards, an NVIDIA Jetson Orin Nano and two Raspberry Pi 4 with 8 GB: the sample audit gives the
+published result in 0.2 to 0.3 seconds with about 24 MiB of memory, and all 1,111 tests of version 1.0.2 pass, in 5 to 10 minutes.
+(With 1.0.1, up to 6 tests failed there, all of them on a limit in seconds.)
+
 ## If you used version 0.1.0
 
 Version 0.1.0 could print a password in its report when the password stood in the start command, for example as an option before the

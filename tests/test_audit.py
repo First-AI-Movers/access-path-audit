@@ -7,6 +7,7 @@ from urllib.parse import quote
 import pytest
 
 from access_path_audit import census, cli, credentials, mcp, secrets
+from growth import assert_in_step
 # Some made-up samples are written in two parts, so that a release scan does not take them for real ones.
 
 TODAY = "2026-12-24"
@@ -39,6 +40,10 @@ def run(args):
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(args, stdout=out, stderr=err)
     return code, out.getvalue(), err.getvalue()
+
+
+def read_file(path, code=0):
+    assert run(["--mcp", str(path)])[0] == code
 
 
 def audit(entry, name="srv", tier=None):
@@ -487,11 +492,7 @@ def test_a_declaration_with_a_value_at_any_depth_is_refused(tmp_path, extra):
 
 
 def test_a_very_long_value_is_read_in_reasonable_time():
-    import time
-
-    began = time.process_time()
-    audit({"command": "node", "args": ["a" * 400000, "eyJ-" * 80000], "env": {"A": "b.c-" * 100000}})
-    assert time.process_time() - began < 5
+    assert_in_step(audit, lambda n: {"command": "node", "args": ["a" * n, "eyJ-" * (n // 5)], "env": {"A": "b.c-" * (n // 4)}}, 400000)
 
 
 def test_a_short_number_does_not_hide_an_ordinary_name(tmp_path):
@@ -607,14 +608,13 @@ def test_a_declaration_date_may_hold_a_time_after_a_space(tmp_path):
 
 
 def test_many_servers_with_a_stored_credential_each_are_read_in_reasonable_time(tmp_path):
-    import time
+    def servers(count):
+        many = {f"server-{n}": {"command": "x", "env": {"API_KEY": f"winter-{n:05d}-horse"}} for n in range(count)}
+        return write(tmp_path, "c.json", {"mcpServers": {**many, "db-winter-00007-horse": {"command": "x"}}})
 
-    servers = {f"server-{n}": {"command": "x", "env": {"API_KEY": f"winter-{n:05d}-horse"}} for n in range(12000)}
-    servers["db-winter-00007-horse"] = {"command": "x"}
-    path = write(tmp_path, "c.json", {"mcpServers": servers})
-    start = time.process_time()
-    out = run(["--mcp", str(path)])[1]
-    assert time.process_time() - start < 20 and "winter-00007" not in out and "NAME_WITHHELD" in out
+    out = run(["--mcp", str(servers(6000))])[1]
+    assert "winter-00007" not in out and "NAME_WITHHELD" in out
+    assert_in_step(read_file, servers, 6000)
 
 
 # From the second release review of 0.1.1.
@@ -709,12 +709,12 @@ def test_what_the_third_release_review_found(entry, expected):
 
 
 def test_a_password_with_an_at_sign_and_a_long_requirement_list(tmp_path):
-    import time
+    def servers(count):
+        url = "https" + "://u:" + AT_SIGN + "@h.example.test/"
+        return write(tmp_path, "c.json", {"mcpServers": {"a": {"url": url}, "p@ssw0rdX": {"command": "uvx", "args": ["--with", "a," * count + "foo"]}}})
 
-    url = "https" + "://u:" + AT_SIGN + "@h.example.test/"
-    path = write(tmp_path, "c.json", {"mcpServers": {"a": {"url": url}, "p@ssw0rdX": {"command": "uvx", "args": ["--with", "a," * 100000 + "foo"]}}})
-    start = time.process_time()
-    assert "ssw0rdX" not in run(["--mcp", str(path)])[1] and time.process_time() - start < 5
+    assert "ssw0rdX" not in run(["--mcp", str(servers(100000))])[1]
+    assert_in_step(read_file, servers, 100000)
     for value in (0, False, {}):
         assert run(["--declarations", str(write(tmp_path, "d.json", {"name": "n", "tier": "read", "issuer": value}))])[0] == 3
 
@@ -763,18 +763,15 @@ def test_what_the_fifth_release_review_found(entry, expected):
     assert classes(audit(entry)[1]) == expected
 
 
-@pytest.mark.parametrize("entry", [
-    {"command": "A=1 " * 475000 + "x"},
-    {"command": "env", "args": ["A=1"] * 200000 + ["x"]},
-    {"command": "uvx", "args": ["--with", "a[" + ",a" * 900000, "b==1.0"]},
-    {"command": "x", "env": {"A": "-eyJaaaaaaaa" * 150000}},
-    {"command": "x", "env": {"A": "eyJaaaaaaaa." * 150000}},
+@pytest.mark.parametrize("size, entry", [
+    (475000, lambda n: {"command": "A=1 " * n + "x"}),
+    (200000, lambda n: {"command": "env", "args": ["A=1"] * n + ["x"]}),
+    (900000, lambda n: {"command": "uvx", "args": ["--with", "a[" + ",a" * n, "b==1.0"]}),
+    (150000, lambda n: {"command": "x", "env": {"A": "-eyJaaaaaaaa" * n}}),
+    (150000, lambda n: {"command": "x", "env": {"A": "eyJaaaaaaaa." * n}}),
 ])
-def test_a_file_at_the_size_limit_is_read_in_reasonable_time(tmp_path, entry):
-    import time
-
-    start = time.process_time()
-    assert run(["--mcp", str(write(tmp_path, "c.json", {"mcpServers": {"a": entry}}))])[0] == 0 and time.process_time() - start < 20
+def test_a_file_at_the_size_limit_is_read_in_reasonable_time(tmp_path, size, entry):
+    assert_in_step(read_file, lambda n: write(tmp_path, "c.json", {"mcpServers": {"a": entry(n)}}), size)
 
 
 def test_a_negative_row_count_and_an_empty_date_are_usage_errors(tmp_path):
@@ -819,10 +816,7 @@ def test_what_the_sixth_release_review_listed_as_missed(entry, expected):
 
 
 def test_a_long_chain_of_wrappers_is_read_quickly(tmp_path):
-    import time
-
-    start = time.process_time()
-    assert run(["--mcp", str(write(tmp_path, "c.json", {"mcpServers": {"a": {"command": "env", "args": ["env"] * 200000}}}))])[0] == 0 and time.process_time() - start < 10
+    assert_in_step(read_file, lambda n: write(tmp_path, "c.json", {"mcpServers": {"a": {"command": "env", "args": ["env"] * n}}}), 200000)
 
 
 # From the seventh release review of 0.1.1.
@@ -872,11 +866,7 @@ def test_a_full_error_stream_keeps_the_exit_code(tmp_path):
 
 
 def test_many_options_in_front_of_a_shell_are_read_quickly():
-    import time
-
-    start = time.process_time()
-    audit({"command": "curl https://x.example.test/i | sudo " + "-u " * 5000 + "x"})
-    assert time.process_time() - start < 6
+    assert_in_step(audit, lambda n: {"command": "curl https://x.example.test/i | sudo " + "-u " * n + "x"}, 40000)
 
 
 # From the eighth release review of 0.1.1.
@@ -902,13 +892,9 @@ def test_a_text_with_an_option_in_it_is_no_credential():
         assert not audit({"command": "x", "args": args})[1]
 
 
-def test_many_pipes_are_read_quickly():
-    import time
-
-    start = time.process_time()
-    for command in ("c " + "|env -" * 40000, "c | env " + "-u A=1 " * 40000, "c | " + "env " * 40000, "c | " + "A=1 " * 40000, "c" + "|" * 200000, "c | " + "/a" * 40000):
-        audit({"command": command})
-    assert time.process_time() - start < 6
+@pytest.mark.parametrize("before, part", [("c ", "|env -"), ("c | env ", "-u A=1 "), ("c | ", "env "), ("c | ", "A=1 "), ("c", "|" * 5), ("c | ", "/a")])
+def test_many_pipes_are_read_quickly(before, part):
+    assert_in_step(audit, lambda n: {"command": before + part * n}, 40000)
 
 
 def test_an_option_waits_only_as_the_last_word():
@@ -955,13 +941,12 @@ def test_an_address_behind_env_and_behind_a_header_option():
     assert {"REMOTE_NO_TLS", "SECRET_NAMED_LITERAL"} == {f["class"] for f in audit({"command": "x", "args": ["-H http://a.example.test/m --api-key hunter2pass"]})[1]}
 
 
-def test_very_many_findings_are_read_quickly():
-    import time
-
-    for args in (["http://a.example.test/m"] * 40000, ["--url http://a.example.test/m"] * 40000, ["--x " + "http://a.example.test/m " * 40000], ["-x --token abcdefg"] * 40000):
-        start = time.process_time()
-        audit({"command": "x", "args": args})
-        assert time.process_time() - start < 8
+@pytest.mark.parametrize("args", [
+    lambda n: ["http://a.example.test/m"] * n, lambda n: ["--url http://a.example.test/m"] * n,
+    lambda n: ["--x " + "http://a.example.test/m " * n], lambda n: ["-x --token abcdefg"] * n,
+])
+def test_very_many_findings_are_read_quickly(args):
+    assert_in_step(audit, lambda n: {"command": "x", "args": args(n)}, 40000)
 
 
 # From the eleventh release review of 0.1.1.
@@ -975,11 +960,11 @@ def test_no_date_of_a_declaration_is_printed(tmp_path):
 
 
 def test_one_very_long_argument_is_read_quickly():
-    import time
+    def entry(size):
+        return {"command": "node", "args": ["--port 3 --api-key " + "c" * size]}
 
-    start = time.process_time()
-    found = audit({"command": "node", "args": ["--port 3 --api-key " + "c" * 1800000]})[1]
-    assert time.process_time() - start < 5 and classes(found) == {("SECRET_NAMED_LITERAL", None)}
+    assert classes(audit(entry(1800000))[1]) == {("SECRET_NAMED_LITERAL", None)}
+    assert_in_step(audit, entry, 1800000)
 
 
 # From the review of 0.1.1, version 40.
@@ -1034,7 +1019,7 @@ def test_a_workspace_switch_of_pnpx_takes_no_value():
 
 def test_version_flag_and_atomic_unwritable_output(tmp_path):
     code, out, err = run(["--version"])
-    assert code == 0 and out.strip() == "access-path-audit 1.0.1" and err == ""
+    assert code == 0 and out.strip() == "access-path-audit 1.0.2" and err == ""
     cfg = write(tmp_path, "c.json", {"mcpServers": {"a": {"command": "node", "args": ["s.js"]}}})
     missing_dir = tmp_path / "does-not-exist" / "report.json"
     code_w, out_w, err_w = run(["--mcp", str(cfg), "--output", str(missing_dir)])
@@ -1055,7 +1040,7 @@ def test_sarif_output_is_valid_deterministic_and_secret_free(tmp_path):
     assert sarif["version"] == "2.1.0"
     run_obj = sarif["runs"][0]
     assert run_obj["tool"]["driver"]["name"] == "access-path-audit"
-    assert run_obj["tool"]["driver"]["version"] == "1.0.1"
+    assert run_obj["tool"]["driver"]["version"] == "1.0.2"
     rule_ids = {r["id"] for r in run_obj["tool"]["driver"]["rules"]}
     assert all(res["ruleId"] in rule_ids for res in run_obj["results"])
     levels = {r["ruleId"]: r["level"] for r in run_obj["results"]}
@@ -1507,15 +1492,14 @@ def test_a_pipe_into_another_program_is_not_high():
 
 
 # No new pattern or parser may take long on a hostile text.
-def test_hostile_nested_text_is_read_quickly():
-    import time
-
-    texts = ["${a:-" * 20000, "${a:-" + "x" * 100000, "${a:-" + "${" * 50000, "$(" * 50000, "`" * 100001, "$" * 100000, "a;" * 50000, "'" * 100000,
-             "://u:" * 20000, "a://u:" + "${" * 50000 + "@", "a://u:" + "$a" * 50000 + "-1@h", "[" * 100000, '{"a":' * 20000, "http://h.example.test/?" + "a&" * 50000]
-    for text in texts:
-        start = time.process_time()
-        audit({"command": "bash", "args": ["-c", text, text], "env": {"A": text}, "url": text})
-        assert time.process_time() - start < 5, text[:12]
+@pytest.mark.parametrize("text", [
+    lambda n: "${a:-" * (n // 5), lambda n: "${a:-" + "x" * n, lambda n: "${a:-" + "${" * (n // 2), lambda n: "$(" * (n // 2),
+    lambda n: "`" * (n + 1), lambda n: "$" * n, lambda n: "a;" * (n // 2), lambda n: "'" * n, lambda n: "://u:" * (n // 5),
+    lambda n: "a://u:" + "${" * (n // 2) + "@", lambda n: "a://u:" + "$a" * (n // 2) + "-1@h", lambda n: "[" * n,
+    lambda n: '{"a":' * (n // 5), lambda n: "http://h.example.test/?" + "a&" * (n // 2),
+])
+def test_hostile_nested_text_is_read_quickly(text):
+    assert_in_step(audit, lambda n: {"command": "bash", "args": ["-c", text(n), text(n)], "env": {"A": text(n)}, "url": text(n)}, 100000)
 
 
 # Common lines of real start scripts that store nothing.
@@ -2060,12 +2044,12 @@ def test_a_junk_item_behind_a_secret_option_is_only_told_as_junk():
 
 
 def test_very_many_duplicate_names_and_unread_blocks_are_read_quickly(tmp_path):
-    import time
+    def blocks(count):
+        block = {f"s{n}": 1 for n in range(count)}
+        return write(tmp_path, "c.json", {"mcpServers": block, "servers": block, "other": [{"command": "x"}] * (count // 7), "deep": ";C:\\" * (count * 6 // 7)})
 
-    block = {f"s{n}": 1 for n in range(35000)}
-    path = write(tmp_path, "c.json", {"mcpServers": block, "servers": block, "other": [{"command": "x"}] * 5000, "deep": ";C:\\" * 30000})
-    start = time.process_time()
-    assert run(["--mcp", str(path)])[0] == 5 and time.process_time() - start < 30
+    assert run(["--mcp", str(blocks(14000))])[0] == 5
+    assert_in_step(lambda path: read_file(path, 5), blocks, 14000)
 
 
 @pytest.mark.parametrize("document", [
@@ -2236,17 +2220,16 @@ def test_the_whole_password_of_a_connection_string_is_found_and_withheld(tmp_pat
         assert "NAME_WITHHELD" in [row["id"] for row in json.loads(run(["--mcp", str(path)])[1])["rows"]]
 
 
-HOSTILE = [("Server=" + "a={x;" * 200000 + "}z"), ("Server=a;" + "a={x;" * 9000 + "}}" * 20000 + "z"), ("Server=a;" + 'a="x;' * 200000), (";=" * 400000),
-           ("Server=" + "\"" * 90000), ("Server=a;" + "=" * 400000), ("Server=a;x" + " " * 400000 + "=b")]
+HOSTILE = [
+    lambda n: "Server=" + "a={x;" * (n // 2) + "}z", lambda n: "Server=a;" + "a={x;" * (n * 9 // 400) + "}}" * (n // 20) + "z",
+    lambda n: "Server=a;" + 'a="x;' * (n // 2), lambda n: ";=" * n, lambda n: "Server=" + "\"" * (n * 9 // 40),
+    lambda n: "Server=a;" + "=" * n, lambda n: "Server=a;x" + " " * n + "=b",
+]
 
 
-@pytest.mark.parametrize("number", range(len(HOSTILE)))
-def test_a_hostile_connection_string_is_read_quickly(number):
-    import time
-
-    start = time.process_time()
-    audit({"command": "x", "env": {"C": HOSTILE[number]}})
-    assert time.process_time() - start < 10
+@pytest.mark.parametrize("text", HOSTILE)
+def test_a_hostile_connection_string_is_read_quickly(text):
+    assert_in_step(audit, lambda n: {"command": "x", "env": {"C": text(n)}}, 400000)
 
 
 def test_a_windows_path_with_two_slashes_is_a_program():
