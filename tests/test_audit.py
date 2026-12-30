@@ -1034,7 +1034,7 @@ def test_a_workspace_switch_of_pnpx_takes_no_value():
 
 def test_version_flag_and_atomic_unwritable_output(tmp_path):
     code, out, err = run(["--version"])
-    assert code == 0 and out.strip() == "access-path-audit 1.0.0" and err == ""
+    assert code == 0 and out.strip() == "access-path-audit 1.0.1" and err == ""
     cfg = write(tmp_path, "c.json", {"mcpServers": {"a": {"command": "node", "args": ["s.js"]}}})
     missing_dir = tmp_path / "does-not-exist" / "report.json"
     code_w, out_w, err_w = run(["--mcp", str(cfg), "--output", str(missing_dir)])
@@ -1055,7 +1055,7 @@ def test_sarif_output_is_valid_deterministic_and_secret_free(tmp_path):
     assert sarif["version"] == "2.1.0"
     run_obj = sarif["runs"][0]
     assert run_obj["tool"]["driver"]["name"] == "access-path-audit"
-    assert run_obj["tool"]["driver"]["version"] == "1.0.0"
+    assert run_obj["tool"]["driver"]["version"] == "1.0.1"
     rule_ids = {r["id"] for r in run_obj["tool"]["driver"]["rules"]}
     assert all(res["ruleId"] in rule_ids for res in run_obj["results"])
     levels = {r["ruleId"]: r["level"] for r in run_obj["results"]}
@@ -2260,3 +2260,71 @@ def test_a_template_reference_is_a_reference_in_an_address():
         assert audit({"url": url})[1] == [], url
     assert audit({"command": "x", "env": {"API_KEY": "{{KEY}}"}})[1] == []
     assert NAMED in found_in({"command": "x", "env": {"API_KEY": "{{KEY}}" + "hunter2"}})[0]
+
+
+# --- 1.0.1: the file named with --output is never one of the inputs ---
+
+SERVERS = {"mcpServers": {"a": {"command": "node", "args": ["s.js"]}}}
+DECLARED = {"schema": "access-path-declaration/v1", "name": "k", "tier": "read"}
+
+
+def _standing(folder):
+    """Every name below ``folder`` with the file behind it and its bytes: equal before and after means nothing was written or removed."""
+    return {str(p): (p.lstat().st_ino, p.lstat().st_mtime_ns, p.read_bytes() if p.is_file() else None) for p in folder.rglob("*")}
+
+
+def _inputs(tmp_path):
+    for name in ("servers", "declared"):
+        (tmp_path / name).mkdir()
+    write(tmp_path, "servers/in.json", SERVERS)
+    write(tmp_path, "servers/second.json", SERVERS)
+    write(tmp_path, "declared/in.json", DECLARED)
+    write(tmp_path, "tiers.json", {"a": "T1"})
+
+
+@pytest.mark.parametrize("options, own", [
+    (["--mcp", "servers/in.json"], "servers/in.json"), (["--mcp", "servers"], "servers/in.json"),
+    (["--mcp", "servers/in.json", "--mcp", "servers/second.json"], "servers/second.json"),
+    (["--declarations", "declared/in.json"], "declared/in.json"), (["--declarations", "declared"], "declared/in.json"),
+    (["--mcp", "servers", "--declarations", "declared", "--tiers", "tiers.json"], "tiers.json"),
+])
+@pytest.mark.parametrize("form", ["same", "relative", "absolute", "folder link", "link", "hard link", "other case"])
+def test_an_output_that_is_an_input_is_refused_and_nothing_changes(tmp_path, monkeypatch, options, own, form):
+    _inputs(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    own = Path(own)
+    typed = {"same": own, "relative": Path("servers/../declared/..") / own, "absolute": tmp_path / own, "folder link": "way" / own,
+             "link": Path("other.json"), "hard link": Path("other.json"), "other case": own.with_name(own.name.upper())}[form]
+    if form == "folder link":
+        Path("way").symlink_to(tmp_path, target_is_directory=True)
+    elif form == "link":
+        typed.symlink_to(own)
+    elif form == "hard link" or form == "other case" and not typed.exists():  # a disk that heeds case: a second name for the file does the same
+        typed.hardlink_to(own)
+    before = _standing(tmp_path)
+    code, out, err = run([*options, "--today", TODAY, "--output", str(typed)])
+    assert (code, out) == (2, "") and err == "USAGE_OUTPUT_IS_INPUT: the file named with --output is also an input; nothing was written\n"
+    assert _standing(tmp_path) == before
+
+
+@pytest.mark.parametrize("option", ["--mcp", "--declarations", "--tiers"])
+def test_the_real_file_behind_a_linked_input_is_an_input(tmp_path, option):
+    _inputs(tmp_path)
+    real = tmp_path / {"--mcp": "servers/in.json", "--declarations": "declared/in.json", "--tiers": "tiers.json"}[option]
+    (tmp_path / "links").mkdir()
+    link = tmp_path / "links/in.json"
+    link.symlink_to(real)
+    before = _standing(tmp_path)
+    for given in [link] if option == "--tiers" else [link, link.parent]:  # the link itself, and a folder that holds it
+        code, _, err = run(["--mcp", str(tmp_path / "servers/second.json"), option, str(given), "--output", str(real)])
+        assert code == 2 and err.startswith("USAGE_OUTPUT_IS_INPUT: ")
+        assert _standing(tmp_path) == before
+
+
+def test_a_file_that_is_no_input_is_still_replaced(tmp_path):
+    _inputs(tmp_path)
+    same_bytes, beside = write(tmp_path, "copy.json", SERVERS), tmp_path / "servers/notes.txt"
+    beside.write_text("old", encoding="utf-8")
+    for target in (same_bytes, beside, tmp_path / "servers/new.json"):  # a copy, a file the folder does not bring in, and a new one
+        assert run(["--mcp", str(tmp_path / "servers"), "--today", TODAY, "--output", str(target)])[::2] == (0, "")
+        assert json.loads(target.read_text(encoding="utf-8"))["schema"] == census.SCHEMA
